@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "raps-reasoning"
+version = "0.1.0"
+description = "Risk-Adaptive Probe Scheduling for quantized reasoning models"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["numpy==2.2.6", "scipy==1.17.1"]
+
+[project.urls]
+Paper = "https://arxiv.org/abs/2612.12491"
+
+[project.scripts]
+raps = "raps.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["raps*"]
+
+[tool.setuptools.package-data]
+raps = ["heads/manifest.json", "heads/*/*.json"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["backend"]
+
+[tool.ruff.lint]
+select = ["E4","E7","E9","F","I"]

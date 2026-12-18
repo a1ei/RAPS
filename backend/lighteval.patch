@@ -1,0 +1,417 @@
+--- a/lighteval/__init__.py
++++ b/lighteval/__init__.py
+@@ -23,4 +23,9 @@
+ import importlib.metadata
+ 
+ 
+-__version__ = importlib.metadata.version(__package__ or __name__)
++# [ExpertPruning-mod] 未通过 pip 安装 lighteval（例如直接从源码 sys.path 注入）时，
++# importlib.metadata.version 会抛 PackageNotFoundError；回退到本地版本号以保证可导入。
++try:
++    __version__ = importlib.metadata.version(__package__ or __name__)
++except importlib.metadata.PackageNotFoundError:
++    __version__ = "0.13.0+expert-pruning"
+--- a/lighteval/logging/info_loggers.py
++++ b/lighteval/logging/info_loggers.py
+@@ -269,9 +269,13 @@
+         self.details[task_name].append(detail)
+ 
+         hash = self.Hash()
+-        hash.example = xxhash.xxh64(doc.query).hexdigest()
+-        hash.input_tokens = xxhash.xxh64(str(model_response.input_tokens)).hexdigest()
+-        hash.cont_tokens = xxhash.xxh64(str(model_response.output_tokens)).hexdigest()
++        hash.example = xxhash.xxh64(doc.query.encode("utf-8")).hexdigest()
++        hash.input_tokens = xxhash.xxh64(
++            str(model_response.input_tokens).encode("utf-8")
++        ).hexdigest()
++        hash.cont_tokens = xxhash.xxh64(
++            str(model_response.output_tokens).encode("utf-8")
++        ).hexdigest()
+         self.hashes[task_name].append(hash)
+ 
+     def aggregate(self):
+@@ -279,16 +283,16 @@
+         for task_name in self.hashes:
+             compiled_hash = self.CompiledHash()
+             compiled_hash.hash_examples = xxhash.xxh64(
+-                "".join(sorted(q.example for q in self.hashes[task_name]))
++                "".join(sorted(q.example for q in self.hashes[task_name])).encode("utf-8")
+             ).hexdigest()  # hash of all the hash - sorted for reproducibility
+             compiled_hash.hash_full_prompts = xxhash.xxh64(
+-                "".join(sorted(q.full_prompt for q in self.hashes[task_name]))
++                "".join(sorted(q.full_prompt for q in self.hashes[task_name])).encode("utf-8")
+             ).hexdigest()  # hash of all the hash - sorted for reproducibility
+             compiled_hash.hash_input_tokens = xxhash.xxh64(
+-                "".join(sorted(q.input_tokens for q in self.hashes[task_name]))
++                "".join(sorted(q.input_tokens for q in self.hashes[task_name])).encode("utf-8")
+             ).hexdigest()  # hash of all the hash - sorted for reproducibility
+             compiled_hash.hash_cont_tokens = xxhash.xxh64(
+-                "".join(sorted(q.cont_tokens for q in self.hashes[task_name]))
++                "".join(sorted(q.cont_tokens for q in self.hashes[task_name])).encode("utf-8")
+             ).hexdigest()  # hash of all the hash - sorted for reproducibility
+             self.compiled_hashes[task_name] = compiled_hash
+ 
+@@ -301,7 +305,7 @@
+             self.compiled_details_over_all_tasks.hashes[hash_type] = xxhash.xxh64(
+                 "".join(
+                     compiled_detail.hashes[hash_type] for _, compiled_detail in sorted(self.compiled_details.items())
+-                )
++                ).encode("utf-8")
+             ).hexdigest()
+ 
+ 
+--- a/lighteval/metrics/utils/extractive_match_utils.py
++++ b/lighteval/metrics/utils/extractive_match_utils.py
+@@ -209,8 +209,13 @@
+     # Build list of regex patterns
+     patterns = [
+         # Display math environments (allow multiline)
+-        rf"(?<!\\)\$\$(?P<{prefix}latexDisplayDollar>{display_dollar_content})(?<!\\)\$\$",
+-        rf"(?<!\\)\\\[(?P<{prefix}latexDisplayBracket>{display_content_bracket})(?<!\\)\\\]",
++        # Reject an unclosed display environment before exploring the boxed
++        # content's three variable-length spans. With thousands of repeated
++        # boxes, the old regex could backtrack for hours after the last $$.
++        # These lookaheads are necessary conditions already enforced by the
++        # closing delimiters below; match spans, groups and priorities are unchanged.
++        rf"(?<!\\)\$\$(?=[\s\S]*(?<!\\)\$\$)(?P<{prefix}latexDisplayDollar>{display_dollar_content})(?<!\\)\$\$",
++        rf"(?<!\\)\\\[(?=[\s\S]*(?<!\\)\\\])(?P<{prefix}latexDisplayBracket>{display_content_bracket})(?<!\\)\\\]",
+         # Inline math environments (single line only)
+         rf"(?<!\\|\d)\$(?P<{prefix}latexInlineDollar>{inline_dollar_content})(?<!\\)\$",
+         rf"(?<!\\)\\\((?P<{prefix}latexInlineParenthesis>{inline_content_parenthesis})(?<!\\)\\\)",
+--- a/lighteval/models/transformers/transformers_model.py
++++ b/lighteval/models/transformers/transformers_model.py
+@@ -689,7 +689,7 @@
+                     # NOTE: we are assuming all items in a batch behave similarly (same
+                     # stop_tokens and max_tokens genrated) which is not necessarily
+                     # the case! Because of that we only use batch size of 1
+-                    stop_tokens = [self.tokenizer.eos_token] + batch[0].stop_sequences
++                    stop_tokens = [self.tokenizer.eos_token] + list(batch[0].stop_sequences or [])
+ 
+                 max_new_tokens = batch[0].generation_size
+                 num_samples = batch[0].num_samples
+--- a/lighteval/models/vllm/vllm_model.py
++++ b/lighteval/models/vllm/vllm_model.py
+@@ -45,7 +45,6 @@
+ 
+ 
+ if is_package_available("vllm"):
+-    import ray
+     from more_itertools import distribute
+     from vllm import LLM, RequestOutput, SamplingParams
+     from vllm.distributed.parallel_state import (
+@@ -161,13 +160,31 @@
+     data_parallel_size: PositiveInt = 1  # how many GPUs to use for data parallelism
+     pipeline_parallel_size: PositiveInt = 1  # how many GPUs to use for pipeline parallelism
+     gpu_memory_utilization: NonNegativeFloat = 0.9  # lower this if you are running out of memory
+-    enable_prefix_caching: bool = None  # whether to enable prefix caching to speed up generation. May use more memory. Should be disabled for LFM2
++    enable_prefix_caching: bool | None = None  # whether to enable prefix caching to speed up generation. May use more memory. Should be disabled for LFM2
+     max_model_length: PositiveInt | None = (
+         None  # maximum length of the model, ussually infered automatically. reduce this if you encouter OOM issues, 4096 is usually enough
+     )
+     quantization: str | None = None
+     load_format: str | None = None
++    # Optional vLLM native-format selectors. Keeping these unset preserves
++    # the existing Hugging Face loading path; Ministral 3 needs both set to
++    # "mistral".
++    tokenizer_mode: str | None = None
++    config_format: str | None = None
+     swap_space: PositiveInt = 4  # CPU swap space size (GiB) per GPU.
++    # [ExpertPruning-mod] 暴露 cpu_offload_gb / enforce_eager 两个字段，方便在 CLI
++    # 里通过 --cpu_offload_gb / --enforce_eager 控制（upstream 里 enforce_eager
++    # 被硬编码为 True，cpu_offload_gb 则完全没暴露）。
++    cpu_offload_gb: float = 0
++    enforce_eager: bool = False
++    allow_deprecated_quantization: bool = False
++    # [NVFP4 backport] Forward vLLM KernelConfig / CacheConfig selections.
++    linear_backend: str = "auto"
++    moe_backend: str = "auto"
++    kv_cache_dtype: str = "auto"
++    # [hif4 quant] Forward vLLM additional_config so local vLLM patches can
++    # enable HiF4 fake activation quantization from the eval entrypoint.
++    additional_config: dict | None = None
+     seed: NonNegativeInt = 1234
+     trust_remote_code: bool = False
+     add_special_tokens: bool = True
+@@ -180,6 +197,9 @@
+     subfolder: str | None = None
+     is_async: bool = False  # Whether to use the async version or sync version of the model
+     override_chat_template: bool = None
++    # [Block_Sparse] Pass through to PromptManager / apply_chat_template (Qwen thinking).
++    # None keeps tokenizer template default; False forces direct answer (no reasoning).
++    enable_thinking: bool | None = None
+ 
+ 
+ @requires("vllm")
+@@ -214,7 +234,12 @@
+ 
+         self.pairwise_tokenization = config.pairwise_tokenization
+ 
+-        self.prompt_manager = PromptManager(self.use_chat_template, self.tokenizer, config.system_prompt)
++        self.prompt_manager = PromptManager(
++            self.use_chat_template,
++            self.tokenizer,
++            config.system_prompt,
++            enable_thinking=config.enable_thinking,
++        )
+ 
+         # Initialize cache for tokenization and predictions
+         self._cache = SampleCache(config)
+@@ -228,7 +253,10 @@
+         if self.model is not None:
+             del self.model
+         gc.collect()
+-        ray.shutdown()
++        if self.data_parallel_size > 1:
++            import ray
++
++            ray.shutdown()
+         destroy_distributed_environment()
+         torch.cuda.empty_cache()
+ 
+@@ -260,16 +288,30 @@
+             "pipeline_parallel_size": config.pipeline_parallel_size,
+             "max_model_len": self._max_length,
+             "swap_space": 4,
++            # [ExpertPruning-mod] forward cpu_offload_gb so users can trade speed for memory.
++            "cpu_offload_gb": config.cpu_offload_gb,
+             "seed": int(config.seed),
+             "max_num_seqs": int(config.max_num_seqs),
+             "max_num_batched_tokens": int(config.max_num_batched_tokens),
+-            "enforce_eager": True,
++            # [ExpertPruning-mod] use the configurable enforce_eager field (upstream hard-codes True).
++            "enforce_eager": config.enforce_eager,
++            "allow_deprecated_quantization": config.allow_deprecated_quantization,
++            # [NVFP4 backport] pass KernelConfig / KV cache dtype through to vllm.LLM.
++            "linear_backend": config.linear_backend,
++            "moe_backend": config.moe_backend,
++            "kv_cache_dtype": config.kv_cache_dtype,
+         }
++        if config.additional_config:
++            self.model_args["additional_config"] = config.additional_config
+ 
+         if config.quantization is not None:
+             self.model_args["quantization"] = config.quantization
+         if config.load_format is not None:
+             self.model_args["load_format"] = config.load_format
++        if config.tokenizer_mode is not None:
++            self.model_args["tokenizer_mode"] = config.tokenizer_mode
++        if config.config_format is not None:
++            self.model_args["config_format"] = config.config_format
+ 
+         if config.data_parallel_size > 1:
+             self.model_args["distributed_executor_backend"] = "ray"
+@@ -298,11 +340,15 @@
+     def _create_auto_tokenizer(self, config: VLLMModelConfig):
+         tokenizer = get_tokenizer(
+             config.tokenizer or config.model_name,  # use HF tokenizer for non-HF models, like GGUF model.
+-            tokenizer_mode="auto",
++            tokenizer_mode=config.tokenizer_mode or "auto",
+             trust_remote_code=config.trust_remote_code,
+             revision=config.revision,
+         )
+-        tokenizer.pad_token = tokenizer.eos_token
++        # Hugging Face tokenizers may need an explicit pad token. vLLM's
++        # native MistralTokenizer already exposes valid pad/eos token IDs,
++        # but intentionally has no string-valued pad_token/eos_token API.
++        if hasattr(tokenizer, "pad_token") and hasattr(tokenizer, "eos_token"):
++            tokenizer.pad_token = tokenizer.eos_token
+         return tokenizer
+ 
+     @cached(SamplingMethod.GENERATIVE)
+@@ -357,13 +403,13 @@
+             inputs = tokenized["input_ids"]
+             context_size = len(inputs[0])
+ 
+-            # left truncate the inputs to the maximum length
++            # Let vLLM enforce max_model_len when max_new_tokens reaches it.
+             if self.max_length is None:
+                 logger.warning(
+                     "The model max_length was not set in the model arguments, so we cannot check if we need to truncate the context."
+                 )
+             elif max_new_tokens is not None:
+-                if context_size + max_new_tokens > self.max_length:
++                if max_new_tokens < self.max_length and context_size + max_new_tokens > self.max_length:
+                     logger.warning(
+                         f"{context_size + max_new_tokens=} which is greater than {self.max_length=}. Truncating context to {self.max_length - max_new_tokens} tokens."
+                     )
+@@ -405,6 +451,19 @@
+ 
+         return dataset.get_original_order(results)
+ 
++    # [ExpertPruning-mod] vLLM 0.10+ 删除了 `LLM.generate(prompt_token_ids=...)`
++    # 这个 kwarg，改为统一走 `prompts=` + `TokensPrompt`。我们锁的 vllm==0.10.2
++    # 属于新 API，如果不做 wrap 会直接抛
++    #   TypeError: LLM.generate() got an unexpected keyword argument 'prompt_token_ids'
++    # 包一层兜底：import 不到 TokensPrompt 时（很老的 vllm）就按原样返回。
++    @staticmethod
++    def _to_vllm_prompts(inputs: list[list[int]]):
++        try:
++            from vllm.inputs import TokensPrompt
++        except ImportError:
++            return inputs
++        return [TokensPrompt(prompt_token_ids=ids) for ids in inputs]
++
+     def _generate(
+         self,
+         inputs: list[list[int]],
+@@ -433,15 +492,19 @@
+             sampling_params.detokenize = False
+ 
+         if self.data_parallel_size > 1:
++            import ray
+ 
+             @ray.remote(num_gpus=self.tensor_parallel_size)
+             def run_inference_one_model(model_args: dict, sampling_params: SamplingParams, requests):
+                 llm = LLM(**model_args)
+-                return llm.generate(prompt_token_ids=requests, sampling_params=sampling_params)
++                # [ExpertPruning-mod] 同上：包成 TokensPrompt 以兼容 vLLM 0.10+。
++                return llm.generate(requests, sampling_params=sampling_params)
+ 
+             # dispatch requests to all self.data_parallel_size workers, in interleaved fashion
+             # interleaved important to balance context lengths across workers
+-            requests = [list(x) for x in distribute(self.data_parallel_size, inputs)]
++            # [ExpertPruning-mod] 先 wrap 成 TokensPrompt，再做 data-parallel 切分。
++            wrapped = self._to_vllm_prompts(inputs)
++            requests = [list(x) for x in distribute(self.data_parallel_size, wrapped)]
+             inputs = ((self.model_args, sampling_params, req) for req in requests)
+             object_refs = [run_inference_one_model.remote(*x) for x in inputs]
+             results = ray.get(object_refs)
+@@ -454,8 +517,9 @@
+                 if x is not None
+             ]
+         else:
++            # [ExpertPruning-mod] 把 token-id list 包成 TokensPrompt（vllm 0.10+ API）。
+             outputs = self.model.generate(
+-                prompt_token_ids=inputs,
++                self._to_vllm_prompts(inputs),
+                 sampling_params=sampling_params,
+                 use_tqdm=True,
+             )
+@@ -565,10 +629,14 @@
+             "pipeline_parallel_size": config.pipeline_parallel_size,
+             "max_model_len": self._max_length,
+             "swap_space": 4,
++            # [ExpertPruning-mod] forward cpu_offload_gb so users can trade speed for memory.
++            "cpu_offload_gb": config.cpu_offload_gb,
+             "seed": int(config.seed),
+             "max_num_seqs": int(config.max_num_seqs),
+             "max_num_batched_tokens": int(config.max_num_batched_tokens),
+-            "enforce_eager": True,
++            # [ExpertPruning-mod] use the configurable enforce_eager field (upstream hard-codes True).
++            "enforce_eager": config.enforce_eager,
++            "allow_deprecated_quantization": config.allow_deprecated_quantization,
+         }
+ 
+         if config.data_parallel_size > 1:
+--- a/lighteval/tasks/prompt_manager.py
++++ b/lighteval/tasks/prompt_manager.py
+@@ -40,10 +40,24 @@
+ 
+ 
+ class PromptManager:
+-    def __init__(self, use_chat_template: bool = False, tokenizer=None, system_prompt: str | None = None):
++    def __init__(
++        self,
++        use_chat_template: bool = False,
++        tokenizer=None,
++        system_prompt: str | None = None,
++        enable_thinking: bool | None = None,
++    ):
+         self.use_chat_template = use_chat_template
+         self.tokenizer = tokenizer
+         self.system_prompt = system_prompt  # System prompt to be used in chat templates
++        # None: leave template default; False/True: pass to apply_chat_template (Qwen thinking)
++        self.enable_thinking = enable_thinking
++
++    def _chat_template_kwargs(self) -> dict:
++        kwargs = {}
++        if self.enable_thinking is not None:
++            kwargs["enable_thinking"] = self.enable_thinking
++        return kwargs
+ 
+     def prepare_prompt(self, doc: Doc) -> str:
+         """Prepare a prompt from a document, either using chat template or plain text format.
+@@ -83,6 +97,7 @@
+             message,
+             tokenize=False,
+             add_generation_prompt=True,
++            **self._chat_template_kwargs(),
+         )
+ 
+     def prepare_prompt_api(self, doc: Doc) -> list[dict[str, str]]:
+@@ -133,6 +148,7 @@
+                 messages,
+                 tokenize=False,
+                 add_generation_prompt=True,
++                **self._chat_template_kwargs(),
+             )
+ 
+         else:  # for apis
+--- a/lighteval/tasks/tasks/ifbench/instructions.py
++++ b/lighteval/tasks/tasks/ifbench/instructions.py
+@@ -512,6 +512,10 @@
+         """Checks if each word of the response starts with the next letter of the alphabet."""
+         value = value.translate(str.maketrans("", "", string.punctuation))
+         words = value.strip("".join(string.punctuation) + " ").split()
++        # [ExpertPruning-mod] 当生成被完全剥离为空（纯标点 / 空回答）时直接判 False，
++        # 避免 words[0] 抛 IndexError 把整条 ifbench 管道崩掉。
++        if not words:
++            return False
+         alphabet = string.ascii_lowercase
+         correct_letter = words[0][0].lower()
+         if correct_letter not in alphabet:  # numbers are fails
+@@ -1252,6 +1256,10 @@
+             if not paragraph:
+                 continue
+             words = paragraph.strip("".join(string.punctuation) + " ").split()
++            # [ExpertPruning-mod] 纯标点 / 空段落时 words 为空，直接跳过，
++            # 否则 words[0] / words[-1] 会抛 IndexError。
++            if not words:
++                continue
+             if words[0] != words[-1]:
+                 return False
+         return True
+--- a/lighteval/tasks/tasks/lcb/codegen_metrics.py
++++ b/lighteval/tasks/tasks/lcb/codegen_metrics.py
+@@ -357,9 +357,11 @@
+     """
+     signal.signal(signal.SIGALRM, timeout_handler)
+ 
+-    # Disable functionalities that can make destructive changes to the test.
+-    # max memory is set to 4GB
+-    reliability_guard()
++    # Disable functionalities that can make destructive changes to the test
++    # and enforce the documented 4 GiB address-space limit. Without passing
++    # this value, a generated allocation such as ``[False] * (10**12)`` can
++    # OOM-kill the entire evaluation container before Python raises an error.
++    reliability_guard(maximum_memory_bytes=4 * 1024**3)
+ 
+     try:
+         in_outs = json.loads(sample["input_output"])
+--- a/lighteval/utils/imports.py
++++ b/lighteval/utils/imports.py
+@@ -63,7 +63,23 @@
+         if not package.specifier:
+             return True
+ 
+-        return installed in package.specifier
++        # [ExpertPruning-mod] 放宽版本约束：只要 package 能被 import（已有 installed
++        # 版本号），就认为可用，忽略 pyproject.toml 里的版本区间。本仓库用
++        # `vllm==0.10.2` 搭配 lighteval 0.13.0（其 pyproject 中写的是
++        # `vllm>=0.10.0,<0.10.2`），原逻辑会直接返回 False 从而触发
++        # `raise_if_package_not_available` 把 VLLMModel 换成 DummyObject；
++        # 对我们的用途来说 VLLMModelConfig 接口在 0.10.x 上基本兼容，硬卡版本意义不大。
++        if installed not in package.specifier:
++            import warnings
++
++            warnings.warn(
++                f"[ExpertPruning-mod] Installed version of `{package.name}` "
++                f"({installed}) does not satisfy constraint `{package}`, but "
++                f"we still treat it as available. If you hit runtime errors, "
++                f"consider aligning versions.",
++                stacklevel=2,
++            )
++        return True
+ 
+ 
+ @lru_cache()

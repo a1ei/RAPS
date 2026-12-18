@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.venv/
+.egg-info/
+*.egg-info/
+build/
+dist/
+*.so
+*.log
+runs/
+.runtime/
+.pytest_cache/
+.ruff_cache/
+!raps/heads/**/*.json
+!raps/heads/manifest.json
+!manifests/calibration_split.jsonl
+!examples/*.json

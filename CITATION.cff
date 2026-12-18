@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "Please cite the RAPS paper."
+title: &title "Shortening Reasoning Traces in Quantized Models via Risk-Adaptive Probe Scheduling"
+type: software
+authors: &authors
+  - {family-names: Liu, given-names: Zhilei}
+  - {family-names: Wang, given-names: Peisong}
+  - {family-names: Shao, given-names: Yuantian}
+  - {family-names: Li, given-names: Chuangyi}
+  - {family-names: Chen, given-names: Yuanteng}
+  - {family-names: Hu, given-names: Qinghao}
+  - {family-names: Li, given-names: Gang}
+  - {family-names: Cheng, given-names: Jian}
+url: "https://arxiv.org/abs/2612.12491"
+identifiers:
+  - type: other
+    value: "arXiv:2612.12491"
+preferred-citation:
+  type: article
+  title: *title
+  authors: *authors
+  journal: arXiv
+  year: 2026
+  url: "https://arxiv.org/abs/2612.12491"

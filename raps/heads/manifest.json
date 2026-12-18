@@ -1,0 +1,42 @@
+{
+  "gptq/qwen35_27b": {
+    "sha256": "edf1e4103de5af28347560799602db704bfb41126e67eea6b0f2cc567342039d",
+    "dim": 5120,
+    "penalty": 0.0001
+  },
+  "gptq/qwen35_35b_a3b": {
+    "sha256": "fa76279f98cff412458609a8aaf1345a1be4cbb8aeb53f402771984aeaa07b84",
+    "dim": 2048,
+    "penalty": 0.0001
+  },
+  "gptq/glm47_flash": {
+    "sha256": "3c03ad88911c868ed674725e33fb3c0f09e284b6b355916d060528fb7061dd05",
+    "dim": 2048,
+    "penalty": 0.0001
+  },
+  "gptq/ministral3_14b": {
+    "sha256": "88321aa06363efd4414cd1301727ea2a300a2998b2e773535e493a70015c6c63",
+    "dim": 5120,
+    "penalty": 0.0001
+  },
+  "awq/qwen35_27b": {
+    "sha256": "92193ea23c8de4e00a5c32a454c1fffb65523ead46d2405051bc40a2947f4213",
+    "dim": 5120,
+    "penalty": 0.0001
+  },
+  "awq/qwen35_35b_a3b": {
+    "sha256": "3fc49005535df1cea11df5c5e970e4ad1fb9492536eb53d5de78da32e6ef487d",
+    "dim": 2048,
+    "penalty": 0.0001
+  },
+  "awq/glm47_flash": {
+    "sha256": "2d8b869adaf0842147647231d18cdbd075ed8ef9cd7e9a510762c98dcf6469e1",
+    "dim": 2048,
+    "penalty": 0.0001
+  },
+  "awq/ministral3_14b": {
+    "sha256": "f5f24a391e6c72526c60a469ee087fe22f76848d2089dd3c6a0eb7cdf2c282f3",
+    "dim": 5120,
+    "penalty": 0.0001
+  }
+}

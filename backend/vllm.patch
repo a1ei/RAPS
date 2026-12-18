@@ -1,0 +1,5333 @@
+--- a/vllm/config/kernel.py
++++ b/vllm/config/kernel.py
+@@ -19,6 +19,21 @@
+     "flashinfer_cutedsl",
+     "marlin",
+     "aiter",
++    "emulation",
++]
++
++# Minimal LinearBackend set for NVFP4 emulation backport.
++# Do not expand to the full v0.27.0 list unless a hard dependency appears.
++LinearBackend = Literal[
++    "auto",
++    "cutlass",
++    "flashinfer_cutlass",
++    "flashinfer_cutedsl",
++    "flashinfer_trtllm",
++    "flashinfer_cudnn",
++    "marlin",
++    "fbgemm",
++    "emulation",
+ ]
+ 
+ 
+@@ -40,11 +55,35 @@
+     - "flashinfer_cutlass": Use FlashInfer with CUTLASS kernels
+     - "flashinfer_cutedsl": Use FlashInfer with CuteDSL kernels (FP4 only)
+     - "marlin": Use Marlin kernels (weight-only quantization)
+-    - "aiter": Use AMD AITer kernels (ROCm only)"""
++    - "aiter": Use AMD AITer kernels (ROCm only)
++    - "emulation": use BF16/FP16 GEMM, dequantizing weights and
++                   running QDQ on activations.
++    """
++
++    linear_backend: LinearBackend = "auto"
++    """Backend for quantized linear layer GEMM kernels. Available options:
++
++    - "auto": Automatically select the best backend based on model and hardware
++    - "cutlass": Use CUTLASS-based kernels
++    - "flashinfer_cutlass": Use FlashInfer with CUTLASS kernels
++    - "flashinfer_cutedsl": Use FlashInfer with CuTe-DSL kernels (NVFP4, MXFP8)
++    - "flashinfer_trtllm": Use FlashInfer with TensorRT-LLM kernels
++    - "flashinfer_cudnn": Use FlashInfer with cuDNN kernels
++    - "marlin": Use Marlin kernels
++    - "fbgemm": Use FBGEMM kernels
++    - "emulation": Use slow dequant-to-BF16 emulation (for testing only)
++    """
+ 
+     @field_validator("moe_backend", mode="before")
+     @classmethod
+     def _normalize_moe_backend(cls, value: Any) -> Any:
++        if isinstance(value, str):
++            return value.lower().replace("-", "_")
++        return value
++
++    @field_validator("linear_backend", mode="before")
++    @classmethod
++    def _normalize_linear_backend(cls, value: Any) -> Any:
+         if isinstance(value, str):
+             return value.lower().replace("-", "_")
+         return value
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -682,6 +682,25 @@
+         # To give each torch profile run a unique instance name.
+         self.instance_id = f"{time.time_ns()}"
+ 
++        if isinstance(self.additional_config, dict):
++            kv_quant_recent_size = int(
++                self.additional_config.get("kv_quant_recent_size", 0)
++            )
++            kv_quant_format = self.additional_config.get("kv_quant_format", "none")
++            if kv_quant_recent_size < 0:
++                raise ValueError("kv_quant_recent_size must be non-negative.")
++            if kv_quant_recent_size > 0 and kv_quant_format not in ("hif4", "hif4-1"):
++                raise ValueError(
++                    "kv_quant_recent_size only supports hif4/hif4-1 KV quantization."
++                )
++            if kv_quant_recent_size > 0 and self.cache_config.enable_prefix_caching:
++                logger.warning_once(
++                    "Disabling prefix caching because HiF4 recent-token KV "
++                    "protection rewrites old KV cache entries.",
++                    scope="local",
++                )
++                self.cache_config.enable_prefix_caching = False
++
+         if self.performance_mode != "balanced":
+             logger.info_once(
+                 "Performance mode set to '%s'.", self.performance_mode, scope="local"
+--- a/vllm/engine/arg_utils.py
++++ b/vllm/engine/arg_utils.py
+@@ -70,7 +70,7 @@
+     PrefixCachingHashAlgo,
+ )
+ from vllm.config.device import Device
+-from vllm.config.kernel import MoEBackend
++from vllm.config.kernel import LinearBackend, MoEBackend
+ from vllm.config.lora import MaxLoRARanks
+ from vllm.config.model import (
+     ConvertOption,
+@@ -432,6 +432,7 @@
+     enable_expert_parallel: bool = ParallelConfig.enable_expert_parallel
+     enable_ep_weight_filter: bool = ParallelConfig.enable_ep_weight_filter
+     moe_backend: MoEBackend = KernelConfig.moe_backend
++    linear_backend: LinearBackend = KernelConfig.linear_backend
+     all2all_backend: All2AllBackend = ParallelConfig.all2all_backend
+     enable_elastic_ep: bool = ParallelConfig.enable_elastic_ep
+     enable_dbo: bool = ParallelConfig.enable_dbo
+@@ -1289,6 +1290,9 @@
+         moe_backend_kwargs = kernel_kwargs["moe_backend"]
+         moe_backend_kwargs["type"] = lambda s: s.lower().replace("-", "_")
+         kernel_group.add_argument("--moe-backend", **moe_backend_kwargs)
++        linear_backend_kwargs = kernel_kwargs["linear_backend"]
++        linear_backend_kwargs["type"] = lambda s: s.lower().replace("-", "_")
++        kernel_group.add_argument("--linear-backend", **linear_backend_kwargs)
+ 
+         # vLLM arguments
+         vllm_kwargs = get_kwargs(VllmConfig)
+@@ -1903,6 +1907,8 @@
+             kernel_config.enable_flashinfer_autotune = self.enable_flashinfer_autotune
+         if self.moe_backend != "auto":
+             kernel_config.moe_backend = self.moe_backend
++        if self.linear_backend != "auto":
++            kernel_config.linear_backend = self.linear_backend
+ 
+         load_config = self.create_load_config()
+ 
+--- a/vllm/model_executor/kernels/linear/__init__.py
++++ b/vllm/model_executor/kernels/linear/__init__.py
+@@ -367,9 +367,21 @@
+     )
+ 
+ 
++# Re-export NVFP4 selection for upstream-compatible import paths.
++from vllm.model_executor.kernels.linear.nvfp4.emulation import (  # noqa: E402
++    EmulationNvFp4LinearKernel,
++)
++from vllm.model_executor.kernels.linear.nvfp4.select import (  # noqa: E402
++    init_nvfp4_linear_kernel,
++    select_nvfp4_linear_kernel,
++)
++
++
+ __all__ = [
+     "init_fp8_linear_kernel",
+     "init_int8_linear_kernel",
++    "init_nvfp4_linear_kernel",
++    "select_nvfp4_linear_kernel",
+     "choose_mp_linear_kernel",
+     "FP8ScaledMMLinearKernel",
+     "Int8ScaledMMLinearKernel",
+@@ -399,4 +411,5 @@
+     "MarlinLinearKernel",
+     "XPUW4A8IntLinearKernel",
+     "XPUwNa16LinearKernel",
++    "EmulationNvFp4LinearKernel",
+ ]
+--- /dev/null
++++ b/vllm/model_executor/kernels/linear/nvfp4/__init__.py
+@@ -0,0 +1,22 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++from vllm.model_executor.kernels.linear.nvfp4.base import (
++    NvFp4LinearKernel,
++    NvFp4LinearLayerConfig,
++)
++from vllm.model_executor.kernels.linear.nvfp4.emulation import (
++    EmulationNvFp4LinearKernel,
++)
++from vllm.model_executor.kernels.linear.nvfp4.select import (
++    init_nvfp4_linear_kernel,
++    select_nvfp4_linear_kernel,
++)
++
++__all__ = [
++    "NvFp4LinearKernel",
++    "NvFp4LinearLayerConfig",
++    "EmulationNvFp4LinearKernel",
++    "init_nvfp4_linear_kernel",
++    "select_nvfp4_linear_kernel",
++]
+--- /dev/null
++++ b/vllm/model_executor/kernels/linear/nvfp4/base.py
+@@ -0,0 +1,76 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++from abc import ABC, abstractmethod
++from dataclasses import dataclass
++
++import torch
++
++from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
++
++
++@dataclass
++class NvFp4LinearLayerConfig:
++    """Configuration for an NVFP4 linear layer.
++
++    All NVFP4 layers share the same structure: packed uint8 weights (2 FP4 values per
++    byte), FP8-E4M3 per-block weight scales (group size 16), and scalar global
++    scales for both weights and activations.
++    """
++
++    pass
++
++
++class NvFp4LinearKernel(ABC):
++    """Base class for NVFP4 quantized linear kernels.
++
++    Each subclass implements a specific GEMM backend (CUTLASS, Marlin, etc).
++    The kernel selection mechanism iterates over registered subclasses in
++    priority order,calling ``is_supported`` and ``can_implement`` to find the best
++    match for the current hardware.
++    """
++
++    def __init__(self, config: NvFp4LinearLayerConfig) -> None:
++        assert self.can_implement(config)[0]
++        assert self.is_supported()[0]
++        self.config = config
++
++    def input_quant_key(self) -> QuantKey | None:
++        """Return the input quantization key supported by this kernel. If the kernel
++        does not support input quantization outside of the kernel, return None.
++        """
++        return None
++
++    @classmethod
++    @abstractmethod
++    def is_supported(
++        cls, compute_capability: int | None = None
++    ) -> tuple[bool, str | None]:
++        """Return whether this kernel can run on the current platform."""
++        raise NotImplementedError
++
++    @classmethod
++    @abstractmethod
++    def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
++        """Return whether this kernel can handle *config*."""
++        raise NotImplementedError
++
++    @abstractmethod
++    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        """Transform weights into the format required by this kernel.
++
++        Called once after checkpoint weights have been loaded onto the
++        device.  Implementations should repack / swizzle / pad weights
++        and scales in-place on *layer*.
++        """
++        raise NotImplementedError
++
++    @abstractmethod
++    def apply_weights(
++        self,
++        layer: torch.nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        """Run the quantized GEMM."""
++        raise NotImplementedError
+--- /dev/null
++++ b/vllm/model_executor/kernels/linear/nvfp4/emulation.py
+@@ -0,0 +1,49 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++import torch
++
++from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
++    kE2M1ToFloat_handle,
++    run_nvfp4_emulations,
++)
++
++from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
++
++
++class EmulationNvFp4LinearKernel(NvFp4LinearKernel):
++    """Software emulation fallback for NVFP4 (dequant → BF16 matmul)."""
++
++    @classmethod
++    def is_supported(
++        cls, compute_capability: int | None = None
++    ) -> tuple[bool, str | None]:
++        # Always available as a last-resort fallback.
++        return True, None
++
++    @classmethod
++    def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
++        return True, None
++
++    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        # Move the E2M1 lookup table to the device now, because
++        # `.to(device)` is not allowed during CUDA graph capture.
++        kE2M1ToFloat_handle.val = kE2M1ToFloat_handle.val.to(layer.weight.device)
++
++    def apply_weights(
++        self,
++        layer: torch.nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        out = run_nvfp4_emulations(
++            x=x,
++            input_global_scale=layer.input_global_scale_inv,
++            weight=layer.weight,
++            weight_scale_swizzled=layer.weight_scale,
++            weight_global_scale=layer.weight_global_scale,
++            swizzle=False,
++        )
++        if bias is not None:
++            out = out + bias
++        return out
+--- /dev/null
++++ b/vllm/model_executor/kernels/linear/nvfp4/legacy.py
+@@ -0,0 +1,65 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Adapter that reuses the pre-v0.27 nvfp4_utils native GEMM path.
++
++Used for ``linear_backend="auto"`` (and explicit native backend names) so we
++do not need to backport Cutlass/Marlin/FlashInfer NVFP4 kernel classes.
++Explicit ``linear_backend="emulation"`` must use ``EmulationNvFp4LinearKernel``
++instead of this adapter.
++"""
++
++from __future__ import annotations
++
++import torch
++
++from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
++    NvFp4LinearBackend,
++    apply_nvfp4_linear,
++    convert_to_nvfp4_linear_kernel_format,
++)
++
++from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
++
++
++class LegacyNvFp4LinearKernel(NvFp4LinearKernel):
++    """Wraps ``NvFp4LinearBackend`` enum + ``nvfp4_utils`` apply/convert."""
++
++    def __init__(
++        self,
++        config: NvFp4LinearLayerConfig,
++        backend: NvFp4LinearBackend,
++    ) -> None:
++        if backend == NvFp4LinearBackend.EMULATION:
++            raise ValueError(
++                "LegacyNvFp4LinearKernel must not be used for emulation; "
++                "use EmulationNvFp4LinearKernel instead."
++            )
++        # Bypass base asserts that call cls.is_supported without backend.
++        self.config = config
++        self.backend = backend
++
++    @classmethod
++    def is_supported(
++        cls, compute_capability: int | None = None
++    ) -> tuple[bool, str | None]:
++        return True, None
++
++    @classmethod
++    def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
++        return True, None
++
++    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        convert_to_nvfp4_linear_kernel_format(self.backend, layer)
++
++    def apply_weights(
++        self,
++        layer: torch.nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        return apply_nvfp4_linear(
++            backend=self.backend,
++            layer=layer,
++            x=x,
++            bias=bias,
++        )
+--- /dev/null
++++ b/vllm/model_executor/kernels/linear/nvfp4/select.py
+@@ -0,0 +1,108 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Focused NVFP4 linear kernel selection (v0.27.0 emulation backport).
++
++Kept separate from ``kernels.linear.__init__`` so ModelOpt / CT / tests can
++select the emulation kernel without importing the full mixed-precision stack.
++"""
++
++from __future__ import annotations
++
++import vllm.envs as envs
++from vllm.logger import init_logger
++from vllm.model_executor.kernels.linear.nvfp4.base import (
++    NvFp4LinearKernel,
++    NvFp4LinearLayerConfig,
++)
++from vllm.model_executor.kernels.linear.nvfp4.emulation import (
++    EmulationNvFp4LinearKernel,
++)
++
++logger = init_logger(__name__)
++
++
++def _get_linear_backend() -> str:
++    """Get the linear_backend setting from the current vllm config."""
++    from vllm.config import get_current_vllm_config_or_none
++
++    config = get_current_vllm_config_or_none()
++    if config is not None:
++        return config.kernel_config.linear_backend
++    return "auto"
++
++
++def init_nvfp4_linear_kernel(use_a16: bool = False) -> NvFp4LinearKernel:
++    """Select and instantiate an NVFP4 linear kernel.
++
++    Focused backport of v0.27.0 selection:
++    - ``linear_backend="emulation"`` (or legacy env
++      ``VLLM_USE_NVFP4_CT_EMULATIONS`` under auto) →
++      ``EmulationNvFp4LinearKernel`` (never Marlin).
++    - ``auto`` / other native names → ``LegacyNvFp4LinearKernel`` wrapping
++      the existing ``nvfp4_utils`` Cutlass/FlashInfer/Marlin path.
++    """
++    config = NvFp4LinearLayerConfig()
++    linear_backend = _get_linear_backend()
++
++    # Compat: old env-var emulation entry under auto.
++    if linear_backend == "auto" and envs.VLLM_USE_NVFP4_CT_EMULATIONS:
++        linear_backend = "emulation"
++
++    if linear_backend == "emulation":
++        if use_a16:
++            raise ValueError(
++                "EmulationNvFp4LinearKernel does not support W4A16; "
++                "requested linear_backend=emulation with use_a16=True."
++            )
++        logger.info_once("Using EmulationNvFp4LinearKernel for NVFP4 GEMM")
++        return EmulationNvFp4LinearKernel(config)
++
++    # Native / auto: reuse pre-existing nvfp4_utils selection (lazy import).
++    from vllm.model_executor.kernels.linear.nvfp4.legacy import (
++        LegacyNvFp4LinearKernel,
++    )
++    from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
++        NvFp4LinearBackend,
++        select_nvfp4_linear_backend,
++    )
++
++    if linear_backend == "auto":
++        if use_a16:
++            backend = NvFp4LinearBackend.MARLIN
++            logger.info_once("Using %s for NVFP4 GEMM (W4A16)", backend)
++        else:
++            backend = select_nvfp4_linear_backend()
++    else:
++        backend_name_map = {
++            "cutlass": NvFp4LinearBackend.VLLM_CUTLASS,
++            "flashinfer_cutlass": NvFp4LinearBackend.FLASHINFER_CUTLASS,
++            "flashinfer_trtllm": NvFp4LinearBackend.FLASHINFER_TRTLLM,
++            "flashinfer_cudnn": NvFp4LinearBackend.FLASHINFER_CUDNN,
++            "marlin": NvFp4LinearBackend.MARLIN,
++            "fbgemm": NvFp4LinearBackend.FBGEMM,
++        }
++        if linear_backend not in backend_name_map:
++            raise ValueError(
++                f"--linear-backend={linear_backend} was requested but no "
++                f"'{linear_backend}' kernel exists for NVFP4 layers."
++            )
++        if use_a16 and backend_name_map[linear_backend] != NvFp4LinearBackend.MARLIN:
++            raise ValueError(
++                f"{backend_name_map[linear_backend]} does not support W4A16"
++            )
++        backend = backend_name_map[linear_backend]
++        logger.info_once("Using %s for NVFP4 GEMM", backend)
++
++    if backend == NvFp4LinearBackend.EMULATION:
++        if use_a16:
++            raise ValueError(
++                "EmulationNvFp4LinearKernel does not support W4A16."
++            )
++        logger.info_once("Using EmulationNvFp4LinearKernel for NVFP4 GEMM")
++        return EmulationNvFp4LinearKernel(config)
++
++    return LegacyNvFp4LinearKernel(config, backend)
++
++
++# Alias matching upstream naming in call sites / docs.
++select_nvfp4_linear_kernel = init_nvfp4_linear_kernel
+--- a/vllm/model_executor/layers/attention/attention.py
++++ b/vllm/model_executor/layers/attention/attention.py
+@@ -13,6 +13,12 @@
+ from vllm.logger import init_logger
+ from vllm.model_executor.layers.attention.kv_transfer_utils import (
+     maybe_transfer_kv_layer,
++)
++from vllm.model_executor.layers.attention.kv_fake_quant import (
++    fake_quant_hif4_new_kv,
++    fake_quant_kv_query,
++    get_kv_quant_config,
++    rewrite_quantized_kv,
+ )
+ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+ from vllm.model_executor.layers.linear import (
+@@ -218,6 +224,9 @@
+             sliding_window = None
+ 
+         vllm_config = get_current_vllm_config()
++        self.kv_quant_config = get_kv_quant_config(
++            getattr(vllm_config, "additional_config", {}) or {}
++        )
+         if cache_config is not None:
+             kv_cache_dtype = cache_config.cache_dtype
+             calculate_kv_scales = cache_config.calculate_kv_scales
+@@ -225,9 +234,12 @@
+             kv_cache_dtype = "auto"
+             calculate_kv_scales = False
+ 
+-        # llm-compressor mdls need to set cache_dtype to "fp8" manually.
++        # llm-compressor models declare an FP8 KV-cache scheme in their
++        # checkpoint config. Honor it only when the user did not explicitly
++        # pick a kv_cache_dtype; an explicit choice (e.g. bfloat16) must win.
++        # Aligned with vLLM v0.27.0 Attention init semantics.
+         kv_cache_scheme = getattr(quant_config, "kv_cache_scheme", None)
+-        if kv_cache_scheme is not None:
++        if kv_cache_scheme is not None and kv_cache_dtype == "auto":
+             kv_cache_dtype = "fp8"
+             calculate_kv_scales = False
+             if cache_config is not None:
+@@ -268,6 +280,12 @@
+         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
+             kv_cache_dtype, vllm_config.model_config
+         )
++        # reshape_and_cache*_flash CUDA ops only accept "auto" / "fp8*".
++        # Explicit BF16/FP16 KV (design: kv_cache_dtype=bfloat16) stores BF16
++        # tensors via kv_cache_torch_dtype, but must pass "auto" to the op —
++        # same effective path as non-quantized KV in DISPATCH_BY_KV_CACHE_DTYPE.
++        if kv_cache_dtype in ("bfloat16", "float16", "half"):
++            kv_cache_dtype = "auto"
+         self.kv_cache_dtype = kv_cache_dtype
+         self.calculate_kv_scales = calculate_kv_scales
+         if num_kv_heads is None:
+@@ -417,6 +435,22 @@
+         if self.calculate_kv_scales:
+             torch.ops.vllm.maybe_calc_kv_scales(query, key, value, self.layer_name)
+         output_dtype = query.dtype
++        kv_quant_config = self.kv_quant_config
++        if kv_quant_config is not None:
++            if self.attn_type != AttentionType.DECODER:
++                raise ValueError("KV fake quant only supports decoder attention.")
++            if self.kv_cache_dtype.startswith("fp8"):
++                raise ValueError(
++                    "KV fake quant does not support fp8 kv_cache_dtype."
++                )
++            if self.attn_backend.forward_includes_kv_cache_update:
++                raise ValueError(
++                    "KV fake quant requires split KV cache update."
++                )
++            if getattr(self.impl, "dcp_world_size", 1) > 1:
++                raise ValueError(
++                    "KV fake quant does not support decode context parallelism."
++                )
+         if self.query_quant is not None:
+             # quantizing with a simple torch operation enables
+             # torch.compile to fuse this into previous ops
+@@ -448,6 +482,15 @@
+                 key = key.view(-1, self.num_kv_heads, self.head_size)
+             if value is not None:
+                 value = value.view(-1, self.num_kv_heads, self.head_size_v)
++            if kv_quant_config is not None:
++                attn_metadata = get_forward_context().attn_metadata
++                if isinstance(attn_metadata, dict):
++                    attn_metadata = attn_metadata[self.layer_name]
++                query = fake_quant_kv_query(
++                    query,
++                    attn_metadata,
++                    kv_quant_config,
++                )
+             kv_cache_dummy_dep = None
+             if self.use_direct_call:
+                 # Skip this if sharing KV cache with an earlier attention layer.
+@@ -668,11 +711,21 @@
+     Returns a dummy that is passed to unified_attention to signal a side effect and
+     the data dependency between them to ensure torch.compile preserves ordering.
+     """
+-    _, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(layer_name)
++    attn_metadata, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(
++        layer_name
++    )
+     if layer_slot_mapping is not None:
+         assert hasattr(attn_layer.impl, "do_kv_cache_update"), (
+             f"{attn_layer.impl.__class__.__name__} does not support kv cache update"
+         )
++        kv_quant_config = getattr(attn_layer, "kv_quant_config", None)
++        if kv_quant_config is not None and kv_quant_config.format in ("hif4", "hif4-1"):
++            key, value = fake_quant_hif4_new_kv(
++                key,
++                value,
++                attn_metadata,
++                kv_quant_config,
++            )
+         attn_layer.impl.do_kv_cache_update(
+             attn_layer,
+             key,
+@@ -680,6 +733,20 @@
+             kv_cache,
+             layer_slot_mapping,
+         )
++        if kv_quant_config is not None and (
++            kv_quant_config.format == "nvfp4" or kv_quant_config.recent_size > 0
++        ):
++            if attn_layer.kv_cache_dtype.startswith("fp8"):
++                raise ValueError(
++                    "KV fake quant does not support fp8 kv_cache_dtype."
++                )
++            key_cache, value_cache = kv_cache.unbind(0)
++            rewrite_quantized_kv(
++                key_cache,
++                value_cache,
++                attn_metadata,
++                kv_quant_config,
++            )
+ 
+     return torch.empty(0, device=kv_cache.device, dtype=kv_cache.dtype)
+ 
+--- /dev/null
++++ b/vllm/model_executor/layers/attention/kv_fake_quant.py
+@@ -0,0 +1,1183 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Fake quantization helpers for full-attention KV cache."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from typing import Any
++
++import torch
++import triton
++import triton.language as tl
++
++from vllm.model_executor.layers.quantization import hif4_fake
++from NVFP4.torch_fake import (
++    FP4_E2M1_MAX,
++    FP8_E4M3FN_MAX,
++    cast_to_fp4_e2m1,
++    cast_to_fp8_e4m3fn,
++)
++
++
++@dataclass(frozen=True)
++class KVQuantConfig:
++    chunk_size: int
++    sink_size: int
++    target: str
++    format: str = "nvfp4"
++    recent_size: int = 0
++    group_size: int = 16
++    query_format: str = "none"
++
++    @property
++    def quant_k(self) -> bool:
++        return self.target in ("kv", "k")
++
++    @property
++    def quant_v(self) -> bool:
++        return self.target in ("kv", "v")
++
++
++Nvfp4KVQuantConfig = KVQuantConfig
++
++
++def get_kv_quant_config(additional_config: dict[str, Any]) -> KVQuantConfig | None:
++    quant_format = additional_config.get("kv_quant_format", "none")
++    recent_size = int(additional_config.get("kv_quant_recent_size", 0))
++    quant_query = additional_config.get("kv_quant_query", "none")
++    if recent_size < 0:
++        raise ValueError("kv_quant_recent_size must be non-negative.")
++    if recent_size > 0 and quant_format not in ("hif4", "hif4-1"):
++        raise ValueError(
++            "kv_quant_recent_size only supports hif4/hif4-1 KV quantization."
++        )
++    if quant_query not in ("none", "enabled", "mxfp8"):
++        raise ValueError(f"Unsupported kv_quant_query: {quant_query}")
++    if quant_format == "none" and quant_query != "none":
++        raise ValueError("kv_quant_query requires KV quantization to be enabled.")
++    if quant_format == "none":
++        return None
++    if quant_format not in ("nvfp4", "hif4", "hif4-1"):
++        raise ValueError(f"Unsupported kv_quant_format: {quant_format}")
++
++    chunk_size = int(additional_config.get("kv_quant_chunk_size", 64))
++    sink_size = int(additional_config.get("kv_quant_sink_size", 4))
++    target = additional_config.get("kv_quant_target", "kv")
++    if quant_format == "nvfp4" and chunk_size < 1:
++        raise ValueError("kv_quant_chunk_size must be positive.")
++    if sink_size < 0:
++        raise ValueError("kv_quant_sink_size must be non-negative.")
++    if target not in ("kv", "k", "v"):
++        raise ValueError(f"Unsupported kv_quant_target: {target}")
++
++    return KVQuantConfig(
++        chunk_size=chunk_size,
++        sink_size=sink_size,
++        target=target,
++        format=quant_format,
++        recent_size=recent_size,
++        query_format={"none": "none", "enabled": "kv", "mxfp8": "mxfp8"}[quant_query],
++    )
++
++
++get_nvfp4_kv_quant_config = get_kv_quant_config
++
++
++def fake_quant_kv_tensor(
++    x: torch.Tensor,
++    config: KVQuantConfig,
++) -> torch.Tensor:
++    if config.format == "nvfp4":
++        return fake_quant_nvfp4_per_head_chunk(x, group_size=config.group_size)
++    if config.format in ("hif4", "hif4-1"):
++        return fake_quant_hif4_tensor(x, config.format)
++    raise ValueError(f"Unsupported kv_quant_format: {config.format}")
++
++
++def fake_quant_hif4_tensor(x: torch.Tensor, quant_format: str = "hif4") -> torch.Tensor:
++    """Apply HiF4 fake quant-dequant along the last dimension."""
++    if not x.is_cuda:
++        if quant_format == "hif4":
++            return hif4_fake.hif4_fake_quantize_hifx4(x)
++        if quant_format == "hif4-1":
++            return hif4_fake.hif4_fake_quantize_hifx4_1(x)
++        raise ValueError(f"Unsupported hif quant format: {quant_format}")
++    if x.ndim != 3:
++        raise ValueError(f"Expected [tokens, heads, head_dim], got {tuple(x.shape)}")
++    if x.shape[0] == 0:
++        return x
++
++    out = torch.empty_like(x)
++    num_tokens, num_heads, head_dim = x.shape
++    _fake_quant_hif4_tensor_kernel[
++        (num_tokens * num_heads, triton.cdiv(head_dim, 64))
++    ](
++        x,
++        out,
++        x.stride(0),
++        x.stride(1),
++        x.stride(2),
++        out.stride(0),
++        out.stride(1),
++        out.stride(2),
++        num_heads,
++        HIF4_1=quant_format == "hif4-1",
++        BLOCK_DIMS=64,
++        HEAD_DIM=head_dim,
++    )
++    return out
++
++
++def fake_quant_mxfp8_tensor(x: torch.Tensor) -> torch.Tensor:
++    """Apply OCP MXFP8 E4M3 fake quant-dequant along the last dimension."""
++    if x.ndim != 3:
++        raise ValueError(f"Expected [tokens, heads, head_dim], got {tuple(x.shape)}")
++    if x.shape[-1] % 32 != 0:
++        raise ValueError(f"MXFP8 requires head_dim divisible by 32, got {x.shape[-1]}.")
++    if x.shape[0] == 0:
++        return x
++    if not x.is_cuda:
++        original_shape = x.shape
++        grouped = x.to(torch.float32).reshape(*original_shape[:-1], -1, 32)
++        amax = grouped.abs().amax(dim=-1, keepdim=True)
++        scale_exp = torch.ceil(torch.log2(amax / FP8_E4M3FN_MAX))
++        scale_exp = torch.clamp(scale_exp, min=-127.0, max=127.0)
++        scale = torch.where(amax == 0, torch.ones_like(amax), torch.exp2(scale_exp))
++        quant = cast_to_fp8_e4m3fn(grouped / scale).to(torch.float32)
++        return (quant * scale).reshape(original_shape).to(x.dtype)
++
++    out = torch.empty_like(x)
++    num_tokens, num_heads, head_dim = x.shape
++    _fake_quant_mxfp8_tensor_kernel[(num_tokens * num_heads, head_dim // 32)](
++        x,
++        out,
++        x.stride(0),
++        x.stride(1),
++        x.stride(2),
++        out.stride(0),
++        out.stride(1),
++        out.stride(2),
++        num_heads,
++        BLOCK_DIMS=32,
++    )
++    return out
++
++
++def fake_quant_nvfp4_per_head_chunk(
++    x: torch.Tensor,
++    group_size: int = 16,
++) -> torch.Tensor:
++    """Fake quant-dequant one token chunk with one dynamic scale per head."""
++    if x.ndim != 3:
++        raise ValueError(f"Expected [tokens, heads, head_dim], got {tuple(x.shape)}")
++    if x.shape[-1] % group_size != 0:
++        raise ValueError(
++            f"head_dim {x.shape[-1]} must be divisible by group_size={group_size}"
++        )
++    if x.shape[0] == 0:
++        return x
++
++    out = torch.empty_like(x)
++    for head_idx in range(x.shape[1]):
++        out[:, head_idx, :] = _fake_quant_nvfp4_tensor(
++            x[:, head_idx, :],
++            group_size=group_size,
++            output_dtype=x.dtype,
++        )
++    return out
++
++
++def fake_quant_kv_query(
++    query: torch.Tensor,
++    attn_metadata: Any,
++    config: KVQuantConfig,
++) -> torch.Tensor:
++    """Fake quantize Q after RoPE, before QK matmul."""
++    if attn_metadata is None or config.query_format == "none":
++        return query
++    if config.query_format == "mxfp8":
++        return fake_quant_mxfp8_tensor(query)
++    if config.query_format != "kv":
++        raise ValueError(f"Unsupported query format: {config.query_format}")
++    if config.format in ("hif4", "hif4-1"):
++        return fake_quant_hif4_tensor(query, config.format)
++    if config.format == "nvfp4" and query.is_cuda:
++        num_actual_tokens = int(getattr(attn_metadata, "num_actual_tokens", query.shape[0]))
++        max_query_len = int(getattr(attn_metadata, "max_query_len", num_actual_tokens))
++        query_start_loc = getattr(attn_metadata, "query_start_loc", None)
++        if query_start_loc is None:
++            raise ValueError("NVFP4 Q fake quant requires attention query_start_loc.")
++        return _fake_quant_nvfp4_query_cuda(
++            query,
++            query_start_loc,
++            config,
++            num_actual_tokens,
++            max_query_len,
++        )
++
++    query_start_loc = getattr(attn_metadata, "query_start_loc", None)
++    if query_start_loc is None:
++        raise ValueError("KV Q fake quant requires attention query_start_loc.")
++
++    out = query.clone()
++    num_reqs = int(query_start_loc.numel()) - 1
++    for req_idx in range(num_reqs):
++        start = int(query_start_loc[req_idx].item())
++        end = int(query_start_loc[req_idx + 1].item())
++        if end > start:
++            out[start:end] = fake_quant_kv_tensor(out[start:end], config)
++    return out
++
++
++fake_quant_nvfp4_query = fake_quant_kv_query
++
++
++def fake_quant_hif4_new_kv(
++    key: torch.Tensor,
++    value: torch.Tensor,
++    attn_metadata: Any,
++    config: KVQuantConfig,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Fake quantize this step's HIF4 K/V before writing to cache."""
++    if config.format not in ("hif4", "hif4-1"):
++        return key, value
++    if attn_metadata is None:
++        return key, value
++    query_start_loc = getattr(attn_metadata, "query_start_loc", None)
++    seq_lens = getattr(attn_metadata, "seq_lens", None)
++    if query_start_loc is None or seq_lens is None:
++        raise ValueError("HIF4 KV fake quant requires query_start_loc and seq_lens.")
++
++    if key.is_cuda:
++        if config.quant_k:
++            key = _fake_quant_hif4_new_kv_cuda(
++                key,
++                query_start_loc,
++                seq_lens,
++                attn_metadata,
++                config.sink_size,
++                config.recent_size,
++                config.format == "hif4-1",
++            )
++        if config.quant_v:
++            value = _fake_quant_hif4_new_kv_cuda(
++                value,
++                query_start_loc,
++                seq_lens,
++                attn_metadata,
++                config.sink_size,
++                config.recent_size,
++                config.format == "hif4-1",
++            )
++        return key, value
++
++    num_actual_tokens = int(getattr(attn_metadata, "num_actual_tokens", key.shape[0]))
++    token_positions, req_indices = _new_token_positions(
++        num_actual_tokens,
++        query_start_loc,
++        seq_lens,
++        key.device,
++    )
++    quant_mask = torch.zeros(key.shape[0], device=key.device, dtype=torch.bool)
++    quant_ends = seq_lens.index_select(0, req_indices) - config.recent_size
++    quant_mask[:num_actual_tokens] = (token_positions >= config.sink_size) & (
++        token_positions < quant_ends
++    )
++    quant_mask = quant_mask.view(-1, 1, 1)
++    if config.quant_k:
++        key_quant = fake_quant_hif4_tensor(key, config.format)
++        key = torch.where(quant_mask, key_quant, key)
++    if config.quant_v:
++        value_quant = fake_quant_hif4_tensor(value, config.format)
++        value = torch.where(quant_mask, value_quant, value)
++    return key, value
++
++
++def rewrite_quantized_kv(
++    key_cache: torch.Tensor,
++    value_cache: torch.Tensor,
++    attn_metadata: Any,
++    config: KVQuantConfig,
++) -> None:
++    """Rewrite quantized KV cache entries in-place after cache update."""
++    if attn_metadata is None:
++        return
++    query_start_loc = getattr(attn_metadata, "query_start_loc", None)
++    seq_lens = getattr(attn_metadata, "seq_lens", None)
++    block_table = getattr(attn_metadata, "block_table", None)
++    if query_start_loc is None or seq_lens is None or block_table is None:
++        raise ValueError("KV fake quant requires full attention metadata.")
++
++    if config.format in ("hif4", "hif4-1") and config.recent_size == 0:
++        return
++    if config.format in ("hif4", "hif4-1") and key_cache.is_cuda:
++        _rewrite_hif4_recent_kv_cache_cuda(
++            key_cache,
++            value_cache,
++            query_start_loc,
++            seq_lens,
++            block_table,
++            attn_metadata,
++            config,
++        )
++        return
++    if config.format == "nvfp4" and key_cache.is_cuda:
++        _rewrite_nvfp4_kv_cache_cuda(
++            key_cache,
++            value_cache,
++            query_start_loc,
++            seq_lens,
++            block_table,
++            attn_metadata,
++            config,
++        )
++        return
++
++    block_size = key_cache.shape[1]
++    num_reqs = int(seq_lens.numel())
++
++    for req_idx in range(num_reqs):
++        query_start = int(query_start_loc[req_idx].item())
++        query_end = int(query_start_loc[req_idx + 1].item())
++        query_len = query_end - query_start
++        seq_len = int(seq_lens[req_idx].item())
++        context_len = seq_len - query_len
++        if context_len < 0:
++            raise ValueError("seq_len must be >= query_len for KV fake quant.")
++
++        for start, end in _quantized_ranges(context_len, seq_len, config):
++            block_ids, block_offsets = _cache_indices_for_positions(
++                req_idx,
++                start,
++                end,
++                block_table,
++                block_size,
++            )
++            if config.quant_k:
++                key_chunk = key_cache[block_ids, block_offsets]
++                key_cache[block_ids, block_offsets] = fake_quant_kv_tensor(
++                    key_chunk,
++                    config,
++                ).to(
++                    key_cache.dtype
++                )
++            if config.quant_v:
++                value_chunk = value_cache[block_ids, block_offsets]
++                value_cache[block_ids, block_offsets] = fake_quant_kv_tensor(
++                    value_chunk,
++                    config,
++                ).to(
++                    value_cache.dtype
++                )
++
++
++rewrite_completed_kv_chunks = rewrite_quantized_kv
++
++
++def _quantized_ranges(
++    context_len: int,
++    seq_len: int,
++    config: KVQuantConfig,
++) -> list[tuple[int, int]]:
++    if config.format == "nvfp4":
++        prev_chunks = _num_completed_chunks(context_len, config)
++        cur_chunks = _num_completed_chunks(seq_len, config)
++        return [
++            (
++                config.sink_size + chunk_idx * config.chunk_size,
++                config.sink_size + (chunk_idx + 1) * config.chunk_size,
++            )
++            for chunk_idx in range(prev_chunks, cur_chunks)
++        ]
++    if config.format in ("hif4", "hif4-1"):
++        start = max(config.sink_size, context_len - config.recent_size)
++        end = min(context_len, seq_len - config.recent_size)
++        return [(start, end)] if start < end else []
++    raise ValueError(f"Unsupported kv_quant_format: {config.format}")
++
++
++def _new_token_positions(
++    num_tokens: int,
++    query_start_loc: torch.Tensor,
++    seq_lens: torch.Tensor,
++    device: torch.device,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    token_indices = torch.arange(num_tokens, device=device, dtype=torch.long)
++    req_idx = torch.searchsorted(query_start_loc[1:], token_indices, right=False)
++    query_lens = query_start_loc[1:] - query_start_loc[:-1]
++    context_lens = seq_lens - query_lens
++    query_offsets = token_indices - query_start_loc.index_select(0, req_idx)
++    return context_lens.index_select(0, req_idx) + query_offsets, req_idx
++
++
++def _cache_indices_for_positions(
++    req_idx: int,
++    start: int,
++    end: int,
++    block_table: torch.Tensor,
++    block_size: int,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    positions = torch.arange(
++        start,
++        end,
++        device=block_table.device,
++        dtype=torch.long,
++    )
++    block_ids = block_table[req_idx].index_select(0, positions // block_size)
++    if torch.any(block_ids < 0):
++        raise ValueError("KV fake quant found invalid block id.")
++    return block_ids, positions % block_size
++
++
++def _num_completed_chunks(seq_len: int, config: KVQuantConfig) -> int:
++    if seq_len <= config.sink_size:
++        return 0
++    return (seq_len - config.sink_size) // config.chunk_size
++
++
++def _next_power_of_2(value: int) -> int:
++    return 1 << (value - 1).bit_length()
++
++
++def _rewrite_nvfp4_kv_cache_cuda(
++    key_cache: torch.Tensor,
++    value_cache: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    seq_lens: torch.Tensor,
++    block_table: torch.Tensor,
++    attn_metadata: Any,
++    config: KVQuantConfig,
++) -> None:
++    max_seq_len = int(getattr(attn_metadata, "max_seq_len", int(seq_lens.numel())))
++    max_non_sink = max(0, max_seq_len - config.sink_size)
++    max_chunks = triton.cdiv(max_non_sink, config.chunk_size)
++    if max_chunks == 0:
++        return
++
++    head_dim = key_cache.shape[-1]
++    if head_dim % config.group_size != 0:
++        raise ValueError(
++            f"head_dim {head_dim} must be divisible by group_size={config.group_size}"
++        )
++    block_size = key_cache.shape[1]
++    num_reqs = int(seq_lens.numel())
++    num_heads = key_cache.shape[-2]
++    _rewrite_nvfp4_kv_cache_kernel[(num_reqs, max_chunks, num_heads)](
++        key_cache,
++        value_cache,
++        query_start_loc,
++        seq_lens,
++        block_table,
++        key_cache.stride(0),
++        key_cache.stride(1),
++        key_cache.stride(2),
++        key_cache.stride(3),
++        value_cache.stride(0),
++        value_cache.stride(1),
++        value_cache.stride(2),
++        value_cache.stride(3),
++        block_table.stride(0),
++        config.sink_size,
++        config.chunk_size,
++        block_size,
++        config.group_size,
++        config.quant_k,
++        config.quant_v,
++        BLOCK_TOKENS=_next_power_of_2(config.chunk_size),
++        BLOCK_DIMS=_next_power_of_2(head_dim),
++        HEAD_DIM=head_dim,
++        GROUP_SIZE=config.group_size,
++    )
++
++
++def _fake_quant_nvfp4_query_cuda(
++    query: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    config: KVQuantConfig,
++    num_actual_tokens: int,
++    max_query_len: int,
++) -> torch.Tensor:
++    if query.shape[-1] % config.group_size != 0:
++        raise ValueError(
++            f"head_dim {query.shape[-1]} must be divisible by group_size={config.group_size}"
++        )
++    out = query.clone()
++    if num_actual_tokens == 0:
++        return out
++    num_reqs = int(query_start_loc.numel()) - 1
++    _, num_heads, head_dim = query.shape
++    _fake_quant_nvfp4_query_kernel[(num_reqs, num_heads)](
++        query,
++        out,
++        query_start_loc,
++        query.stride(0),
++        query.stride(1),
++        query.stride(2),
++        out.stride(0),
++        out.stride(1),
++        out.stride(2),
++        config.group_size,
++        BLOCK_TOKENS=_next_power_of_2(max_query_len),
++        BLOCK_DIMS=_next_power_of_2(head_dim),
++        HEAD_DIM=head_dim,
++        GROUP_SIZE=config.group_size,
++    )
++    return out
++
++
++def _fake_quant_hif4_new_kv_cuda(
++    x: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    seq_lens: torch.Tensor,
++    attn_metadata: Any,
++    sink_size: int,
++    recent_size: int,
++    hif4_1: bool,
++) -> torch.Tensor:
++    if x.ndim != 3:
++        raise ValueError(f"Expected [tokens, heads, head_dim], got {tuple(x.shape)}")
++    out = torch.empty_like(x)
++    num_actual_tokens = int(getattr(attn_metadata, "num_actual_tokens", x.shape[0]))
++    if x.shape[0] == 0:
++        return out
++    num_reqs = int(query_start_loc.numel()) - 1
++    _, num_heads, head_dim = x.shape
++    _fake_quant_hif4_new_kv_kernel[
++        (x.shape[0] * num_heads, triton.cdiv(head_dim, 64))
++    ](
++        x,
++        out,
++        query_start_loc,
++        seq_lens,
++        x.stride(0),
++        x.stride(1),
++        x.stride(2),
++        out.stride(0),
++        out.stride(1),
++        out.stride(2),
++        num_heads,
++        num_actual_tokens,
++        sink_size,
++        recent_size,
++        BLOCK_DIMS=64,
++        HEAD_DIM=head_dim,
++        NUM_REQS=num_reqs,
++        HIF4_1=hif4_1,
++    )
++    return out
++
++
++def _rewrite_hif4_recent_kv_cache_cuda(
++    key_cache: torch.Tensor,
++    value_cache: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    seq_lens: torch.Tensor,
++    block_table: torch.Tensor,
++    attn_metadata: Any,
++    config: KVQuantConfig,
++) -> None:
++    max_query_len = int(getattr(attn_metadata, "max_query_len", 0))
++    if max_query_len <= 0:
++        max_query_len = int((query_start_loc[1:] - query_start_loc[:-1]).max().item())
++    max_rewrite_tokens = min(config.recent_size, max_query_len)
++    if max_rewrite_tokens == 0:
++        return
++
++    def rewrite(cache: torch.Tensor) -> None:
++        num_reqs = int(seq_lens.numel())
++        num_heads = cache.shape[-2]
++        head_dim = cache.shape[-1]
++        _rewrite_hif4_recent_cache_kernel[
++            (
++                num_reqs,
++                max_rewrite_tokens * num_heads,
++                triton.cdiv(head_dim, 64),
++            )
++        ](
++            cache,
++            query_start_loc,
++            seq_lens,
++            block_table,
++            cache.stride(0),
++            cache.stride(1),
++            cache.stride(2),
++            cache.stride(3),
++            block_table.stride(0),
++            num_heads,
++            config.sink_size,
++            config.recent_size,
++            cache.shape[1],
++            HIF4_1=config.format == "hif4-1",
++            BLOCK_DIMS=64,
++            HEAD_DIM=head_dim,
++        )
++
++    if config.quant_k:
++        rewrite(key_cache)
++    if config.quant_v:
++        rewrite(value_cache)
++
++
++@triton.jit
++def _round_nearest_even_tl(x):
++    floored = tl.floor(x)
++    frac = x - floored
++    half = frac == 0.5
++    odd = (floored - 2.0 * tl.floor(floored * 0.5)) == 1.0
++    return tl.where((frac > 0.5) | (half & odd), floored + 1.0, floored)
++
++
++@triton.jit
++def _hif4_fake_quant_block_tl(x, valid_mask, BLOCK_DIMS: tl.constexpr):
++    offsets = tl.arange(0, BLOCK_DIMS)
++    abs_x = tl.abs(tl.where(valid_mask, x, 0.0))
++    max_lv1 = tl.max(abs_x, axis=0)
++
++    max_lv2 = tl.zeros((BLOCK_DIMS,), tl.float32)
++    for group_start in tl.static_range(0, BLOCK_DIMS, 8):
++        group_mask = (offsets >= group_start) & (offsets < group_start + 8)
++        group_max = tl.max(tl.where(group_mask & valid_mask, abs_x, 0.0), axis=0)
++        max_lv2 = tl.where(group_mask, group_max, max_lv2)
++
++    max_lv3 = tl.zeros((BLOCK_DIMS,), tl.float32)
++    for group_start in tl.static_range(0, BLOCK_DIMS, 4):
++        group_mask = (offsets >= group_start) & (offsets < group_start + 4)
++        group_max = tl.max(tl.where(group_mask & valid_mask, abs_x, 0.0), axis=0)
++        max_lv3 = tl.where(group_mask, group_max, max_lv3)
++
++    div7 = tl.full((), 1.0 / 7.0, tl.float32).to(tl.bfloat16).to(tl.float32)
++    scale_factor = (max_lv1 * div7).to(tl.bfloat16).to(tl.float32)
++    scale_factor = tl.minimum(tl.maximum(scale_factor, 3.552713678800501e-15), 49152.0)
++    exp_sf = tl.floor(tl.log2(scale_factor))
++    mant_sf = scale_factor / tl.exp2(exp_sf) * 128.0
++    scale_factor = _round_nearest_even_tl(mant_sf) / 128.0 * tl.exp2(exp_sf)
++    exp_sf = tl.floor(tl.log2(scale_factor))
++    scale_factor = (
++        _round_nearest_even_tl(scale_factor * tl.exp2(2.0 - exp_sf))
++        * tl.exp2(exp_sf - 2.0)
++    )
++    rec_sf = (1.0 / scale_factor).to(tl.bfloat16).to(tl.float32)
++
++    scale_lv2 = tl.exp2(tl.floor(tl.minimum(tl.maximum(max_lv2 * rec_sf, 0.0), 4.0) / 4.0))
++    scale_lv3 = tl.exp2(
++        tl.floor(tl.minimum(tl.maximum(max_lv3 * rec_sf / scale_lv2, 0.0), 2.0) / 2.0)
++    )
++    mant = abs_x / scale_lv2 / scale_lv3 * rec_sf
++    mant = tl.floor(mant * 4.0 + 0.5) / 4.0
++    mant = tl.minimum(mant, 1.75)
++    sign = tl.where(x > 0.0, 1.0, tl.where(x < 0.0, -1.0, 0.0))
++    return sign * mant * scale_lv2 * scale_lv3 * scale_factor
++
++
++@triton.jit
++def _hif4_1_fake_quant_block_tl(x, valid_mask, BLOCK_DIMS: tl.constexpr):
++    abs_x = tl.abs(tl.where(valid_mask, x, 0.0))
++    max_abs = tl.max(abs_x, axis=0)
++    div = tl.full((), 1.0 / 1.75, tl.float32).to(tl.bfloat16).to(tl.float32)
++    scale_factor = (max_abs * div).to(tl.bfloat16).to(tl.float32)
++    scale_factor = tl.minimum(tl.maximum(scale_factor, 3.552713678800501e-15), 49152.0)
++    exp_sf = tl.floor(tl.log2(scale_factor))
++    scale_factor = (
++        _round_nearest_even_tl(scale_factor * tl.exp2(2.0 - exp_sf))
++        * tl.exp2(exp_sf - 2.0)
++    )
++    rec_sf = (1.0 / scale_factor).to(tl.bfloat16).to(tl.float32)
++    mant = abs_x * rec_sf
++    mant = tl.floor(mant * 4.0 + 0.5) / 4.0
++    mant = tl.minimum(mant, 1.75)
++    sign = tl.where(x > 0.0, 1.0, tl.where(x < 0.0, -1.0, 0.0))
++    return sign * mant * scale_factor
++
++
++@triton.jit
++def _fake_quant_hif4_tensor_kernel(
++    x_ptr,
++    out_ptr,
++    x_stride_0,
++    x_stride_1,
++    x_stride_2,
++    out_stride_0,
++    out_stride_1,
++    out_stride_2,
++    num_heads,
++    HIF4_1: tl.constexpr,
++    BLOCK_DIMS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++):
++    row = tl.program_id(0)
++    block_idx = tl.program_id(1)
++    token_idx = row // num_heads
++    head_idx = row - token_idx * num_heads
++    dims = block_idx * BLOCK_DIMS + tl.arange(0, BLOCK_DIMS)
++    mask = dims < HEAD_DIM
++    x = tl.load(
++        x_ptr + token_idx * x_stride_0 + head_idx * x_stride_1 + dims * x_stride_2,
++        mask=mask,
++        other=0.0,
++    ).to(tl.float32)
++    if HIF4_1:
++        out = _hif4_1_fake_quant_block_tl(x, mask, BLOCK_DIMS)
++    else:
++        out = _hif4_fake_quant_block_tl(x, mask, BLOCK_DIMS)
++    tl.store(
++        out_ptr + token_idx * out_stride_0 + head_idx * out_stride_1 + dims * out_stride_2,
++        out,
++        mask=mask,
++    )
++
++
++@triton.jit
++def _fake_quant_hif4_new_kv_kernel(
++    x_ptr,
++    out_ptr,
++    query_start_loc_ptr,
++    seq_lens_ptr,
++    x_stride_0,
++    x_stride_1,
++    x_stride_2,
++    out_stride_0,
++    out_stride_1,
++    out_stride_2,
++    num_heads,
++    num_actual_tokens,
++    sink_size,
++    recent_size,
++    BLOCK_DIMS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    NUM_REQS: tl.constexpr,
++    HIF4_1: tl.constexpr,
++):
++    row = tl.program_id(0)
++    block_idx = tl.program_id(1)
++    token_idx = row // num_heads
++    head_idx = row - token_idx * num_heads
++    dims = block_idx * BLOCK_DIMS + tl.arange(0, BLOCK_DIMS)
++    mask = dims < HEAD_DIM
++    x = tl.load(
++        x_ptr + token_idx * x_stride_0 + head_idx * x_stride_1 + dims * x_stride_2,
++        mask=mask,
++        other=0.0,
++    ).to(tl.float32)
++
++    abs_pos = tl.full((), 0, tl.int64)
++    quant_end = tl.full((), 0, tl.int64)
++    found = token_idx < 0
++    for req_idx in tl.static_range(0, NUM_REQS):
++        query_start = tl.load(query_start_loc_ptr + req_idx)
++        query_end = tl.load(query_start_loc_ptr + req_idx + 1)
++        in_req = (token_idx >= query_start) & (token_idx < query_end)
++        query_len = query_end - query_start
++        seq_len = tl.load(seq_lens_ptr + req_idx)
++        context_len = seq_len - query_len
++        req_abs_pos = context_len + token_idx - query_start
++        abs_pos = tl.where(in_req, req_abs_pos, abs_pos)
++        quant_end = tl.where(in_req, seq_len - recent_size, quant_end)
++        found = found | in_req
++
++    should_quant = (
++        (token_idx < num_actual_tokens)
++        & found
++        & (abs_pos >= sink_size)
++        & (abs_pos < quant_end)
++    )
++    if HIF4_1:
++        quant = _hif4_1_fake_quant_block_tl(x, mask, BLOCK_DIMS)
++    else:
++        quant = _hif4_fake_quant_block_tl(x, mask, BLOCK_DIMS)
++    out = tl.where(should_quant, quant, x)
++    tl.store(
++        out_ptr + token_idx * out_stride_0 + head_idx * out_stride_1 + dims * out_stride_2,
++        out,
++        mask=mask,
++    )
++
++
++@triton.jit
++def _rewrite_hif4_recent_cache_kernel(
++    cache_ptr,
++    query_start_loc_ptr,
++    seq_lens_ptr,
++    block_table_ptr,
++    cache_stride_0,
++    cache_stride_1,
++    cache_stride_2,
++    cache_stride_3,
++    block_table_stride_0,
++    num_heads,
++    sink_size,
++    recent_size,
++    block_size,
++    HIF4_1: tl.constexpr,
++    BLOCK_DIMS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++):
++    req_idx = tl.program_id(0)
++    row = tl.program_id(1)
++    block_idx = tl.program_id(2)
++    token_offset = row // num_heads
++    head_idx = row - token_offset * num_heads
++
++    query_start = tl.load(query_start_loc_ptr + req_idx)
++    query_end = tl.load(query_start_loc_ptr + req_idx + 1)
++    query_len = query_end - query_start
++    seq_len = tl.load(seq_lens_ptr + req_idx)
++    context_len = seq_len - query_len
++    start = tl.maximum(sink_size, context_len - recent_size)
++    end = tl.minimum(context_len, seq_len - recent_size)
++    position = start + token_offset
++    process = position < end
++
++    block_id = tl.load(
++        block_table_ptr + req_idx * block_table_stride_0 + position // block_size,
++        mask=process,
++        other=0,
++    )
++    dims = block_idx * BLOCK_DIMS + tl.arange(0, BLOCK_DIMS)
++    mask = process & (dims < HEAD_DIM)
++    ptrs = (
++        cache_ptr
++        + block_id * cache_stride_0
++        + (position % block_size) * cache_stride_1
++        + head_idx * cache_stride_2
++        + dims * cache_stride_3
++    )
++    x = tl.load(ptrs, mask=mask, other=0.0).to(tl.float32)
++    if HIF4_1:
++        out = _hif4_1_fake_quant_block_tl(x, mask, BLOCK_DIMS)
++    else:
++        out = _hif4_fake_quant_block_tl(x, mask, BLOCK_DIMS)
++    tl.store(ptrs, out, mask=mask)
++
++
++@triton.jit
++def _cast_to_fp8_e4m3fn_tl(x):
++    sign = tl.where(x < 0.0, -1.0, 1.0)
++    abs_x = tl.minimum(tl.abs(x), 448.0)
++    safe_abs_x = tl.where(abs_x == 0.0, 1.0, abs_x)
++    exponent = tl.floor(tl.log2(safe_abs_x))
++    exponent = tl.minimum(tl.maximum(exponent, -6.0), 8.0)
++    step = tl.exp2(exponent - 3.0)
++    rounded = _round_nearest_even_tl(abs_x / step) * step
++    rounded = tl.minimum(rounded, 448.0)
++    return rounded * sign
++
++
++@triton.jit
++def _fake_quant_mxfp8_tensor_kernel(
++    x_ptr,
++    out_ptr,
++    x_stride_0,
++    x_stride_1,
++    x_stride_2,
++    out_stride_0,
++    out_stride_1,
++    out_stride_2,
++    num_heads,
++    BLOCK_DIMS: tl.constexpr,
++):
++    row = tl.program_id(0)
++    block_idx = tl.program_id(1)
++    token_idx = row // num_heads
++    head_idx = row - token_idx * num_heads
++    dims = block_idx * BLOCK_DIMS + tl.arange(0, BLOCK_DIMS)
++    x = tl.load(
++        x_ptr + token_idx * x_stride_0 + head_idx * x_stride_1 + dims * x_stride_2
++    ).to(tl.float32)
++
++    amax = tl.max(tl.abs(x), axis=0)
++    raw_scale = amax / 448.0
++    scale_exp = tl.ceil(tl.log2(tl.where(raw_scale == 0.0, 1.0, raw_scale)))
++    scale_exp = tl.minimum(tl.maximum(scale_exp, -127.0), 127.0)
++    scale = tl.where(amax == 0.0, 1.0, tl.exp2(scale_exp))
++    out = _cast_to_fp8_e4m3fn_tl(x / scale) * scale
++
++    tl.store(
++        out_ptr
++        + token_idx * out_stride_0
++        + head_idx * out_stride_1
++        + dims * out_stride_2,
++        out,
++    )
++
++
++@triton.jit
++def _cast_to_fp4_e2m1_tl(x):
++    sign = tl.where(x < 0.0, -1.0, 1.0)
++    abs_x = tl.abs(x)
++    out = tl.full(abs_x.shape, 6.0, tl.float32)
++    out = tl.where(abs_x <= 0.25, 0.0, out)
++    out = tl.where((abs_x > 0.25) & (abs_x < 0.75), 0.5, out)
++    out = tl.where((abs_x >= 0.75) & (abs_x <= 1.25), 1.0, out)
++    out = tl.where((abs_x > 1.25) & (abs_x < 1.75), 1.5, out)
++    out = tl.where((abs_x >= 1.75) & (abs_x <= 2.5), 2.0, out)
++    out = tl.where((abs_x > 2.5) & (abs_x < 3.5), 3.0, out)
++    out = tl.where((abs_x >= 3.5) & (abs_x <= 5.0), 4.0, out)
++    return out * sign
++
++
++@triton.jit
++def _quantize_cache_tensor_tl(
++    cache_ptr,
++    query_start_loc_ptr,
++    seq_lens_ptr,
++    block_table_ptr,
++    cache_stride_0,
++    cache_stride_1,
++    cache_stride_2,
++    cache_stride_3,
++    block_table_stride_0,
++    sink_size,
++    chunk_size,
++    block_size,
++    group_size: tl.constexpr,
++    BLOCK_TOKENS: tl.constexpr,
++    BLOCK_DIMS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    GROUP_SIZE: tl.constexpr,
++):
++    req_idx = tl.program_id(0)
++    chunk_idx = tl.program_id(1)
++    head_idx = tl.program_id(2)
++
++    query_start = tl.load(query_start_loc_ptr + req_idx)
++    query_end = tl.load(query_start_loc_ptr + req_idx + 1)
++    query_len = query_end - query_start
++    seq_len = tl.load(seq_lens_ptr + req_idx)
++    context_len = seq_len - query_len
++    prev_chunks = tl.maximum(context_len - sink_size, 0) // chunk_size
++    cur_chunks = tl.maximum(seq_len - sink_size, 0) // chunk_size
++    process = (chunk_idx >= prev_chunks) & (chunk_idx < cur_chunks)
++
++    positions = sink_size + chunk_idx * chunk_size + tl.arange(0, BLOCK_TOKENS)
++    token_mask = positions < (sink_size + (chunk_idx + 1) * chunk_size)
++    token_mask = token_mask & process
++    block_ids = tl.load(
++        block_table_ptr + req_idx * block_table_stride_0 + positions // block_size,
++        mask=token_mask,
++        other=0,
++    )
++    block_offsets = positions % block_size
++    global_amax = tl.full((), 0.0, tl.float32)
++
++    for group_start in tl.static_range(0, BLOCK_DIMS, GROUP_SIZE):
++        dims = group_start + tl.arange(0, GROUP_SIZE)
++        ptrs = (
++            cache_ptr
++            + block_ids[:, None] * cache_stride_0
++            + block_offsets[:, None] * cache_stride_1
++            + head_idx * cache_stride_2
++            + dims[None, :] * cache_stride_3
++        )
++        mask = token_mask[:, None] & (dims[None, :] < HEAD_DIM)
++        x = tl.load(ptrs, mask=mask, other=0.0).to(tl.float32)
++        group_abs = tl.max(tl.abs(tl.where(mask, x, 0.0)), axis=1)
++        group_amax = tl.max(group_abs, axis=0)
++        global_amax = tl.maximum(global_amax, group_amax)
++
++    global_scale = tl.where(global_amax == 0.0, 0.0, 2688.0 / global_amax)
++
++    for group_start in tl.static_range(0, BLOCK_DIMS, GROUP_SIZE):
++        dims = group_start + tl.arange(0, GROUP_SIZE)
++        ptrs = (
++            cache_ptr
++            + block_ids[:, None] * cache_stride_0
++            + block_offsets[:, None] * cache_stride_1
++            + head_idx * cache_stride_2
++            + dims[None, :] * cache_stride_3
++        )
++        mask = token_mask[:, None] & (dims[None, :] < HEAD_DIM)
++        x = tl.load(ptrs, mask=mask, other=0.0).to(tl.float32)
++        token_amax = tl.max(tl.abs(tl.where(mask, x, 0.0)), axis=1)
++        block_scale = global_scale * (token_amax / 6.0)
++        block_scale = tl.minimum(tl.maximum(block_scale, -448.0), 448.0)
++        block_scale = _cast_to_fp8_e4m3fn_tl(block_scale)
++        output_scale = tl.where(block_scale == 0.0, 0.0, global_scale / block_scale)
++        scaled = tl.minimum(tl.maximum(x * output_scale[:, None], -6.0), 6.0)
++        x_fp4 = _cast_to_fp4_e2m1_tl(scaled)
++        dequant_scale = tl.where(global_scale == 0.0, 0.0, block_scale / global_scale)
++        tl.store(ptrs, x_fp4 * dequant_scale[:, None], mask=mask)
++
++
++@triton.jit
++def _rewrite_nvfp4_kv_cache_kernel(
++    key_cache_ptr,
++    value_cache_ptr,
++    query_start_loc_ptr,
++    seq_lens_ptr,
++    block_table_ptr,
++    key_stride_0,
++    key_stride_1,
++    key_stride_2,
++    key_stride_3,
++    value_stride_0,
++    value_stride_1,
++    value_stride_2,
++    value_stride_3,
++    block_table_stride_0,
++    sink_size,
++    chunk_size,
++    block_size,
++    group_size: tl.constexpr,
++    quant_k: tl.constexpr,
++    quant_v: tl.constexpr,
++    BLOCK_TOKENS: tl.constexpr,
++    BLOCK_DIMS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    GROUP_SIZE: tl.constexpr,
++):
++    if quant_k:
++        _quantize_cache_tensor_tl(
++            key_cache_ptr,
++            query_start_loc_ptr,
++            seq_lens_ptr,
++            block_table_ptr,
++            key_stride_0,
++            key_stride_1,
++            key_stride_2,
++            key_stride_3,
++            block_table_stride_0,
++            sink_size,
++            chunk_size,
++            block_size,
++            group_size,
++            BLOCK_TOKENS,
++            BLOCK_DIMS,
++            HEAD_DIM,
++            GROUP_SIZE,
++        )
++    if quant_v:
++        _quantize_cache_tensor_tl(
++            value_cache_ptr,
++            query_start_loc_ptr,
++            seq_lens_ptr,
++            block_table_ptr,
++            value_stride_0,
++            value_stride_1,
++            value_stride_2,
++            value_stride_3,
++            block_table_stride_0,
++            sink_size,
++            chunk_size,
++            block_size,
++            group_size,
++            BLOCK_TOKENS,
++            BLOCK_DIMS,
++            HEAD_DIM,
++            GROUP_SIZE,
++        )
++
++
++@triton.jit
++def _fake_quant_nvfp4_query_kernel(
++    query_ptr,
++    out_ptr,
++    query_start_loc_ptr,
++    query_stride_0,
++    query_stride_1,
++    query_stride_2,
++    out_stride_0,
++    out_stride_1,
++    out_stride_2,
++    group_size: tl.constexpr,
++    BLOCK_TOKENS: tl.constexpr,
++    BLOCK_DIMS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    GROUP_SIZE: tl.constexpr,
++):
++    req_idx = tl.program_id(0)
++    head_idx = tl.program_id(1)
++    token_offsets = tl.arange(0, BLOCK_TOKENS)
++    query_start = tl.load(query_start_loc_ptr + req_idx)
++    query_end = tl.load(query_start_loc_ptr + req_idx + 1)
++    query_len = query_end - query_start
++    tokens = query_start + token_offsets
++    token_mask = token_offsets < query_len
++    global_amax = tl.full((), 0.0, tl.float32)
++
++    for group_start in tl.static_range(0, BLOCK_DIMS, GROUP_SIZE):
++        dims = group_start + tl.arange(0, GROUP_SIZE)
++        ptrs = (
++            query_ptr
++            + tokens[:, None] * query_stride_0
++            + head_idx * query_stride_1
++            + dims[None, :] * query_stride_2
++        )
++        mask = token_mask[:, None] & (dims[None, :] < HEAD_DIM)
++        x = tl.load(ptrs, mask=mask, other=0.0).to(tl.float32)
++        group_abs = tl.max(tl.abs(tl.where(mask, x, 0.0)), axis=1)
++        group_amax = tl.max(group_abs, axis=0)
++        global_amax = tl.maximum(global_amax, group_amax)
++
++    global_scale = tl.where(global_amax == 0.0, 0.0, 2688.0 / global_amax)
++
++    for group_start in tl.static_range(0, BLOCK_DIMS, GROUP_SIZE):
++        dims = group_start + tl.arange(0, GROUP_SIZE)
++        ptrs = (
++            query_ptr
++            + tokens[:, None] * query_stride_0
++            + head_idx * query_stride_1
++            + dims[None, :] * query_stride_2
++        )
++        out_ptrs = (
++            out_ptr
++            + tokens[:, None] * out_stride_0
++            + head_idx * out_stride_1
++            + dims[None, :] * out_stride_2
++        )
++        mask = token_mask[:, None] & (dims[None, :] < HEAD_DIM)
++        x = tl.load(ptrs, mask=mask, other=0.0).to(tl.float32)
++        token_amax = tl.max(tl.abs(tl.where(mask, x, 0.0)), axis=1)
++        block_scale = global_scale * (token_amax / 6.0)
++        block_scale = tl.minimum(tl.maximum(block_scale, -448.0), 448.0)
++        block_scale = _cast_to_fp8_e4m3fn_tl(block_scale)
++        output_scale = tl.where(block_scale == 0.0, 0.0, global_scale / block_scale)
++        scaled = tl.minimum(tl.maximum(x * output_scale[:, None], -6.0), 6.0)
++        x_fp4 = _cast_to_fp4_e2m1_tl(scaled)
++        dequant_scale = tl.where(global_scale == 0.0, 0.0, block_scale / global_scale)
++        tl.store(out_ptrs, x_fp4 * dequant_scale[:, None], mask=mask)
++
++
++def _fake_quant_nvfp4_tensor(
++    x: torch.Tensor,
++    group_size: int,
++    output_dtype: torch.dtype,
++) -> torch.Tensor:
++    original_shape = x.shape
++    hidden_size = original_shape[-1]
++    x_2d = x.reshape(-1, hidden_size).to(torch.float32)
++    x_grouped = x_2d.reshape(x_2d.shape[0], hidden_size // group_size, group_size)
++
++    global_amax = x_grouped.abs().amax()
++    global_scale = torch.where(
++        global_amax == 0,
++        torch.zeros((), device=x.device, dtype=torch.float32),
++        torch.tensor(
++            FP8_E4M3FN_MAX * FP4_E2M1_MAX,
++            device=x.device,
++            dtype=torch.float32,
++        )
++        / global_amax,
++    )
++
++    amax = x_grouped.abs().amax(dim=-1, keepdim=True)
++    block_scale = global_scale * (amax / FP4_E2M1_MAX)
++    block_scale = torch.clamp(block_scale, min=-FP8_E4M3FN_MAX, max=FP8_E4M3FN_MAX)
++    block_scale = cast_to_fp8_e4m3fn(block_scale).to(torch.float32)
++
++    output_scale = torch.where(
++        block_scale == 0,
++        torch.zeros_like(block_scale),
++        global_scale / block_scale,
++    )
++    scaled = torch.clamp(
++        x_grouped * output_scale,
++        min=-FP4_E2M1_MAX,
++        max=FP4_E2M1_MAX,
++    )
++    x_fp4 = cast_to_fp4_e2m1(scaled)
++    dequant_scale = torch.where(
++        global_scale == 0,
++        torch.zeros_like(block_scale),
++        block_scale / global_scale,
++    )
++    return (x_fp4 * dequant_scale).reshape(original_shape).to(output_dtype)
+--- /dev/null
++++ b/vllm/model_executor/layers/fused_moe/experts/hif4_emulation_moe.py
+@@ -0,0 +1,454 @@
++"""HiF4 MoE runtime for materialized BF16 expert weights."""
++
++from __future__ import annotations
++
++import torch
++import torch.nn.functional as F
++
++from vllm import _custom_ops as ops
++from vllm.model_executor.layers.fused_moe.config import (
++    FUSED_MOE_UNQUANTIZED_CONFIG,
++)
++from vllm.model_executor.layers.fused_moe.fused_moe import (
++    invoke_fused_moe_triton_kernel,
++    try_get_optimal_moe_config,
++)
++from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
++    moe_align_block_size,
++)
++from vllm.model_executor.layers.quantization import hif4_fake
++from vllm.model_executor.layers.quantization.hif4_triton import (
++    hif4_quantize_hifx4_triton,
++)
++from vllm.model_executor.layers.quantization.hif4_transform_triton import (
++    hif4_online_routed_qdq_triton,
++    hif4_r64_quantize_hifx4_triton,
++    hif4_silu_mul_triton,
++)
++from vllm.triton_utils import tl
++
++
++def _compute_type(dtype: torch.dtype):
++    if dtype == torch.bfloat16:
++        return tl.bfloat16
++    if dtype == torch.float16:
++        return tl.float16
++    if dtype == torch.float32:
++        return tl.float32
++    raise ValueError(f"Unsupported HiF4 MoE dtype: {dtype}")
++
++
++def _apply_hif4_triton_moe(
++    hidden_states: torch.Tensor,
++    w13: torch.Tensor,
++    w2: torch.Tensor,
++    topk_weights: torch.Tensor,
++    topk_ids: torch.Tensor,
++    *,
++    use_r64: bool = False,
++    quant_format: str = "hif4",
++) -> torch.Tensor:
++    """Two routed Triton GEMMs with activation QDQ before each GEMM."""
++    if quant_format not in {"hif4", "mxfp4"}:
++        raise ValueError(f"Unsupported routed activation quantization: {quant_format}")
++    if hidden_states.dim() != 2 or not hidden_states.is_contiguous():
++        raise ValueError(
++            "HiF4 Triton MoE expects contiguous [tokens, hidden] input"
++        )
++    if w13.stride(-1) != 1 or w2.stride(-1) != 1:
++        raise ValueError("HiF4 Triton MoE weights must be contiguous on K")
++    if topk_weights.dim() != 2 or topk_ids.shape != topk_weights.shape:
++        raise ValueError(
++            "HiF4 Triton MoE top-k tensors must have matching 2D shapes"
++        )
++
++    num_tokens, hidden = hidden_states.shape
++    num_experts = w13.size(0)
++    intermediate_twice = w13.size(1)
++    top_k_num = topk_ids.size(1)
++    if (
++        w13.size(2) != hidden
++        or w2.size(0) != num_experts
++        or w2.size(1) != hidden
++    ):
++        raise ValueError("HiF4 MoE materialized weight shape mismatch")
++    if intermediate_twice % 2 != 0 or w2.size(2) * 2 != intermediate_twice:
++        raise ValueError("HiF4 MoE gate/up/down dimensions are inconsistent")
++
++    config = try_get_optimal_moe_config(
++        w13.size(),
++        w2.size(),
++        top_k_num,
++        FUSED_MOE_UNQUANTIZED_CONFIG.config_name(hidden_states.dtype),
++        num_tokens,
++        block_shape=None,
++    )
++    compute_type = _compute_type(hidden_states.dtype)
++
++    # Match vLLM's modular MoE workspace reuse: W13 output and W2 output share
++    # one backing buffer; input-QDQ and post-SwiGLU QDQ share the other. CUDA
++    # stream ordering makes the reuse safe because each earlier consumer is
++    # enqueued before the later writer reuses the same storage.
++    intermediate = intermediate_twice // 2
++    cache1_numel = num_tokens * top_k_num * intermediate_twice
++    cache3_numel = num_tokens * top_k_num * hidden
++    workspace13 = torch.empty(
++        max(cache1_numel, cache3_numel),
++        device=hidden_states.device,
++        dtype=hidden_states.dtype,
++    )
++    cache1 = workspace13[:cache1_numel].view(
++        num_tokens, top_k_num, intermediate_twice
++    )
++    cache3 = workspace13[:cache3_numel].view(num_tokens, top_k_num, hidden)
++
++    x_q_numel = num_tokens * hidden
++    cache2_numel = num_tokens * top_k_num * intermediate
++    workspace2 = torch.empty(
++        max(x_q_numel, cache2_numel),
++        device=hidden_states.device,
++        dtype=hidden_states.dtype,
++    )
++    x_q = workspace2[:x_q_numel].view(num_tokens, hidden)
++    cache2 = workspace2[:cache2_numel].view(
++        num_tokens * top_k_num, intermediate
++    )
++    if quant_format == "mxfp4":
++        x_q.copy_(hif4_fake.mxfp4_fake_quantize(hidden_states))
++    elif use_r64:
++        hif4_r64_quantize_hifx4_triton(hidden_states, out=x_q)
++    else:
++        hif4_quantize_hifx4_triton(hidden_states, out=x_q)
++
++    sorted_ids, routed_experts, padded_count = moe_align_block_size(
++        topk_ids,
++        config["BLOCK_SIZE_M"],
++        num_experts,
++    )
++
++    invoke_fused_moe_triton_kernel(
++        x_q,
++        w13,
++        cache1,
++        None,
++        None,
++        None,
++        sorted_ids,
++        routed_experts,
++        padded_count,
++        False,
++        top_k_num,
++        config,
++        compute_type=compute_type,
++        use_fp8_w8a8=False,
++        use_int8_w8a8=False,
++        use_int8_w8a16=False,
++        use_int4_w4a16=False,
++        per_channel_quant=False,
++        block_shape=None,
++    )
++
++    torch.ops._C.silu_and_mul(cache2, cache1.view(-1, intermediate_twice))
++    if quant_format == "mxfp4":
++        cache2.copy_(hif4_fake.mxfp4_fake_quantize(cache2))
++    elif use_r64:
++        hif4_r64_quantize_hifx4_triton(cache2, out=cache2)
++    else:
++        hif4_quantize_hifx4_triton(cache2, out=cache2)
++
++    invoke_fused_moe_triton_kernel(
++        cache2,
++        w2,
++        cache3,
++        None,
++        None,
++        topk_weights,
++        sorted_ids,
++        routed_experts,
++        padded_count,
++        True,
++        1,
++        config,
++        compute_type=compute_type,
++        use_fp8_w8a8=False,
++        use_int8_w8a8=False,
++        use_int8_w8a16=False,
++        use_int4_w4a16=False,
++        per_channel_quant=False,
++        block_shape=None,
++    )
++
++    out = torch.empty_like(hidden_states)
++    ops.moe_sum(cache3, out)
++    return out
++
++
++def apply_mxfp4_fused_moe(
++    hidden_states: torch.Tensor,
++    w13: torch.Tensor,
++    w2: torch.Tensor,
++    topk_weights: torch.Tensor,
++    topk_ids: torch.Tensor,
++) -> torch.Tensor:
++    """A800 W4A4 QDQ reference path for GPTQ-MXFP4 routed experts."""
++    if not hidden_states.is_cuda:
++        raise ValueError("MXFP4 routed expert QDQ requires CUDA")
++    return _apply_hif4_triton_moe(
++        hidden_states, w13, w2, topk_weights, topk_ids,
++        quant_format="mxfp4",
++    )
++
++
++def _apply_hif4_online_triton_moe(
++    hidden_states: torch.Tensor,
++    w13: torch.Tensor,
++    w2: torch.Tensor,
++    topk_weights: torch.Tensor,
++    topk_ids: torch.Tensor,
++    d_gate: torch.Tensor,
++    d_up: torch.Tensor,
++    d_down: torch.Tensor,
++    *,
++    use_r64: bool,
++    rot_order: str,
++) -> torch.Tensor:
++    """Exact Online path with independent Gate/Up/Down expert DIAGs."""
++    if hidden_states.dim() != 2 or not hidden_states.is_contiguous():
++        raise ValueError("Online HiF4 MoE expects contiguous [tokens, hidden]")
++    num_tokens, hidden = hidden_states.shape
++    num_experts = int(w13.size(0))
++    intermediate_twice = int(w13.size(1))
++    if intermediate_twice % 2:
++        raise ValueError("w13 output dimension must be even")
++    intermediate = intermediate_twice // 2
++    top_k_num = int(topk_ids.size(1))
++    if tuple(d_gate.shape) != (num_experts, hidden):
++        raise ValueError(f"D_gate shape mismatch: {tuple(d_gate.shape)}")
++    if tuple(d_up.shape) != (num_experts, hidden):
++        raise ValueError(f"D_up shape mismatch: {tuple(d_up.shape)}")
++    if tuple(d_down.shape) != (num_experts, intermediate):
++        raise ValueError(f"D_down shape mismatch: {tuple(d_down.shape)}")
++
++    route_ids = topk_ids.reshape(-1, 1).contiguous()
++    route_weights = topk_weights.reshape(-1, 1).contiguous()
++    route_rows = num_tokens * top_k_num
++    gate_w = w13[:, :intermediate, :]
++    up_w = w13[:, intermediate:, :]
++    config = try_get_optimal_moe_config(
++        gate_w.size(),
++        w2.size(),
++        1,
++        FUSED_MOE_UNQUANTIZED_CONFIG.config_name(hidden_states.dtype),
++        route_rows,
++        block_shape=None,
++    )
++    compute_type = _compute_type(hidden_states.dtype)
++    sorted_ids, routed_experts, padded_count = moe_align_block_size(
++        route_ids, config["BLOCK_SIZE_M"], num_experts
++    )
++
++    gate_q = hif4_online_routed_qdq_triton(
++        hidden_states,
++        route_ids,
++        d_gate,
++        source_top_k=top_k_num,
++        use_r64=use_r64,
++        rot_order=rot_order,
++    )
++    up_q = hif4_online_routed_qdq_triton(
++        hidden_states,
++        route_ids,
++        d_up,
++        source_top_k=top_k_num,
++        use_r64=use_r64,
++        rot_order=rot_order,
++    )
++    gate_out = torch.empty(
++        route_rows, 1, intermediate,
++        device=hidden_states.device,
++        dtype=hidden_states.dtype,
++    )
++    up_out = torch.empty_like(gate_out)
++    common = dict(
++        A_scale=None,
++        B_scale=None,
++        topk_weights=None,
++        sorted_token_ids=sorted_ids,
++        expert_ids=routed_experts,
++        num_tokens_post_padded=padded_count,
++        mul_routed_weight=False,
++        top_k=1,
++        config=config,
++        compute_type=compute_type,
++        use_fp8_w8a8=False,
++        use_int8_w8a8=False,
++        use_int8_w8a16=False,
++        use_int4_w4a16=False,
++        per_channel_quant=False,
++        block_shape=None,
++    )
++    invoke_fused_moe_triton_kernel(gate_q, gate_w, gate_out, **common)
++    invoke_fused_moe_triton_kernel(up_q, up_w, up_out, **common)
++
++    hidden = hif4_silu_mul_triton(
++        gate_out.view(route_rows, intermediate),
++        up_out.view(route_rows, intermediate),
++    )
++    down_q = hif4_online_routed_qdq_triton(
++        hidden,
++        route_ids,
++        d_down,
++        source_top_k=1,
++        use_r64=use_r64,
++        rot_order=rot_order,
++    )
++    down_out = torch.empty(
++        route_rows, 1, hidden_states.size(1),
++        device=hidden_states.device,
++        dtype=hidden_states.dtype,
++    )
++    invoke_fused_moe_triton_kernel(
++        down_q,
++        w2,
++        down_out,
++        None,
++        None,
++        route_weights,
++        sorted_ids,
++        routed_experts,
++        padded_count,
++        True,
++        1,
++        config,
++        compute_type=compute_type,
++        use_fp8_w8a8=False,
++        use_int8_w8a8=False,
++        use_int8_w8a16=False,
++        use_int4_w4a16=False,
++        per_channel_quant=False,
++        block_shape=None,
++    )
++    routed = down_out.view(num_tokens, top_k_num, hidden_states.size(1))
++    out = torch.empty_like(hidden_states)
++    ops.moe_sum(routed, out)
++    return out
++
++
++def apply_hif4_online_fused_moe(
++    hidden_states: torch.Tensor,
++    w13: torch.Tensor,
++    w2: torch.Tensor,
++    topk_weights: torch.Tensor,
++    topk_ids: torch.Tensor,
++    d_gate: torch.Tensor,
++    d_up: torch.Tensor,
++    d_down: torch.Tensor,
++    *,
++    use_r64: bool,
++    rot_order: str,
++) -> torch.Tensor:
++    if not hidden_states.is_cuda:
++        raise ValueError("Online HiF4 fused MoE currently requires CUDA")
++    return _apply_hif4_online_triton_moe(
++        hidden_states,
++        w13,
++        w2,
++        topk_weights,
++        topk_ids,
++        d_gate,
++        d_up,
++        d_down,
++        use_r64=use_r64,
++        rot_order=rot_order,
++    )
++
++
++def apply_hif4_fused_moe(
++    hidden_states: torch.Tensor,
++    w13: torch.Tensor,
++    w2: torch.Tensor,
++    topk_weights: torch.Tensor,
++    topk_ids: torch.Tensor,
++    *,
++    use_r64: bool = False,
++) -> torch.Tensor:
++    """Run materialized HiF4 MoE.
++
++    CUDA uses vLLM's routed Triton GEMM layout, eliminating the Python expert
++    loop. CPU keeps the grouped PyTorch implementation as a correctness
++    reference for unit tests.
++    """
++    if hidden_states.is_cuda:
++        from vllm.model_executor.layers.quantization import hif4_runtime
++
++        runtime_spec = hif4_runtime.current_hif4_runtime_spec()
++        if runtime_spec is not None:
++            algorithm = hif4_runtime.algorithm_variant(runtime_spec)
++            if algorithm == "online":
++                layer_idx = hif4_runtime.current_layer(hidden_states.device)
++                # Gate/Up D match unreplicated hidden; Down D matches the local
++                # TP shard of the expert intermediate width (w13 out/2).
++                local_intermediate = int(w13.size(1)) // 2
++                d_gate, d_up, d_down, online_spec = (
++                    hif4_runtime.online_moe_scales_by_layer(
++                        layer_idx,
++                        hidden_states.device,
++                        hidden_cols=int(hidden_states.shape[-1]),
++                        down_cols=local_intermediate,
++                    )
++                )
++                return _apply_hif4_online_triton_moe(
++                    hidden_states,
++                    w13,
++                    w2,
++                    topk_weights,
++                    topk_ids,
++                    d_gate,
++                    d_up,
++                    d_down,
++                    use_r64=bool(online_spec.get("use_r64", False)),
++                    rot_order=str(online_spec.get("rot_order", "diag_then_rot")),
++                )
++            use_r64 = use_r64 or bool(runtime_spec.get("use_r64", False))
++            use_r64 = use_r64 or runtime_spec.get("variant") in {
++                "r64",
++                "fusable_r64",
++            }
++        return _apply_hif4_triton_moe(
++            hidden_states,
++            w13,
++            w2,
++            topk_weights,
++            topk_ids,
++            use_r64=use_r64,
++        )
++
++    if use_r64:
++        raise ValueError("CPU HiF4 MoE reference does not implement R64")
++    num_tokens, hidden = hidden_states.shape
++    x_q = hif4_fake.hif4_fake_quantize_hifx4(hidden_states)
++    acc = torch.zeros(
++        num_tokens,
++        hidden,
++        device=hidden_states.device,
++        dtype=torch.float32,
++    )
++    token_index = torch.arange(num_tokens, device=hidden_states.device)
++    for slot in range(topk_ids.shape[1]):
++        expert_ids = topk_ids[:, slot]
++        scale = topk_weights[:, slot].to(dtype=torch.float32).unsqueeze(-1)
++        slot_down = torch.empty(
++            num_tokens,
++            hidden,
++            device=hidden_states.device,
++            dtype=x_q.dtype,
++        )
++        for expert in torch.unique(expert_ids).tolist():
++            idx = token_index[expert_ids == expert]
++            x_e = x_q.index_select(0, idx)
++            gu = F.linear(x_e, w13[expert])
++            gate, up = gu.chunk(2, dim=-1)
++            act_q = hif4_fake.hif4_fake_quantize_hifx4(F.silu(gate) * up)
++            slot_down.index_copy_(0, idx, F.linear(act_q, w2[expert]))
++        acc += slot_down.float() * scale
++    return acc.to(dtype=hidden_states.dtype)
+--- /dev/null
++++ b/vllm/model_executor/layers/fused_moe/experts/hif4_online_reference_moe.py
+@@ -0,0 +1,47 @@
++"""HiF4 online expert-specific MoE correctness runtime."""
++
++from __future__ import annotations
++
++import torch
++import torch.nn.functional as F
++
++from vllm.model_executor.layers.quantization import hif4_fake
++
++
++def _scale(z: torch.Tensor) -> torch.Tensor:
++    return torch.exp2(z.to(torch.float32))
++
++
++def apply_hif4_online_reference_moe(
++    hidden_states: torch.Tensor,
++    gate_weight: torch.Tensor,
++    up_weight: torch.Tensor,
++    down_weight: torch.Tensor,
++    topk_weights: torch.Tensor,
++    topk_ids: torch.Tensor,
++    z_gate: torch.Tensor,
++    z_up: torch.Tensor,
++    z_down: torch.Tensor,
++) -> torch.Tensor:
++    num_tokens, hidden = hidden_states.shape
++    out = torch.zeros_like(hidden_states)
++    for token in range(num_tokens):
++        acc = torch.zeros(hidden, device=hidden_states.device, dtype=torch.float32)
++        for slot in range(topk_ids.shape[1]):
++            expert = int(topk_ids[token, slot].item())
++            x_gate = hif4_fake.hif4_fake_quantize_hifx4(
++                hidden_states[token].float().mul(_scale(z_gate[expert]).to(hidden_states.device)).unsqueeze(0)
++            ).squeeze(0)
++            x_up = hif4_fake.hif4_fake_quantize_hifx4(
++                hidden_states[token].float().mul(_scale(z_up[expert]).to(hidden_states.device)).unsqueeze(0)
++            ).squeeze(0)
++            gate = F.linear(x_gate.to(gate_weight.dtype), gate_weight[expert])
++            up = F.linear(x_up.to(up_weight.dtype), up_weight[expert])
++            act = F.silu(gate) * up
++            act_q = hif4_fake.hif4_fake_quantize_hifx4(
++                act.float().mul(_scale(z_down[expert]).to(act.device)).unsqueeze(0)
++            ).squeeze(0)
++            down = F.linear(act_q.to(down_weight.dtype), down_weight[expert])
++            acc += down.float() * float(topk_weights[token, slot].item())
++        out[token] = acc.to(out.dtype)
++    return out
+--- /dev/null
++++ b/vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py
+@@ -0,0 +1,532 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""
++NVFP4 quantization emulation for MoE.
++
++Backported from vLLM v0.27.0 and adapted to the local TritonExperts /
++FusedMoEExperts APIs. On SM80 (no Triton ``tl.float8e4nv``), block scales
++are converted to float32 before the fused GEMM kernel; E2M1 / scale math
++matches upstream.
++"""
++
++from typing import Any
++
++import torch
++
++import vllm.model_executor.layers.fused_moe.modular_kernel as mk
++from vllm.logger import init_logger
++from vllm.model_executor.layers.fused_moe.activation import MoEActivation
++from vllm.model_executor.layers.fused_moe.config import (
++    FusedMoEConfig,
++    FusedMoEQuantConfig,
++)
++from vllm.model_executor.layers.fused_moe.fused_moe import (
++    TritonExperts,
++    try_get_optimal_moe_config,
++    write_zeros_to_output,
++)
++from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
++    moe_align_block_size,
++)
++from vllm.model_executor.layers.fused_moe.utils import (
++    _resize_cache,
++    moe_kernel_quantize_input,
++)
++from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
++    _e2m1_inline,
++    _nvfp4_triton_fp8e4nv_supported,
++)
++from vllm.model_executor.layers.quantization.utils.quant_utils import (
++    QuantKey,
++    kNvfp4Dynamic,
++    kNvfp4Static,
++)
++from vllm.triton_utils import tl, triton
++
++logger = init_logger(__name__)
++
++
++@triton.jit
++def fused_moe_nvfp4_emulation_kernel(
++    a_ptr,
++    b_ptr,
++    c_ptr,
++    b_scale_ptr,
++    w_global_scale_ptr,
++    topk_weights_ptr,
++    sorted_token_ids_ptr,
++    expert_ids_ptr,
++    num_tokens_post_padded_ptr,
++    N: tl.constexpr,
++    K: tl.constexpr,
++    EM,
++    num_valid_tokens,
++    # Strides — A [M, K]
++    stride_am,
++    stride_ak,
++    # Strides — B [E, N, K//2], passed as (expert, K-packed, N)
++    stride_be,
++    stride_bk,
++    stride_bn,
++    # Strides — C [M, topk, N]
++    stride_cm,
++    stride_cn,
++    # Strides — B_scale [E, N, K//BLOCK], passed as (expert, K-scale, N)
++    stride_bse,
++    stride_bsk,
++    stride_bsn,
++    block_k_diviable: tl.constexpr,
++    BLOCK_SIZE_M: tl.constexpr,
++    BLOCK_SIZE_N: tl.constexpr,
++    BLOCK_SIZE_K: tl.constexpr,
++    GROUP_SIZE_M: tl.constexpr,
++    MUL_ROUTED_WEIGHT: tl.constexpr,
++    top_k: tl.constexpr,
++    compute_type: tl.constexpr,
++    group_size: tl.constexpr,
++    SCALES_ARE_FP32: tl.constexpr,
++):
++    """
++    Fused MoE kernel for emulated NVFP4 weight-only dequantization + GEMM.
++
++    Activations A are BF16 (already QDQ'd externally).
++    Weights B are packed uint8 NVFP4 [E, N, K//2] — two FP4 values per byte
++    along the K dimension.
++    B_scale holds per-block FP8-E4M3 scales [E, N, K // group_size]
++    (or float32 after SM80 pre-conversion).
++    w_global_scale is a per-expert scalar global scale.
++
++    The dequantization formula per element is:
++        w_float = e2m1_decode(nibble) * (block_scale_fp8 * global_scale)
++    """
++    BLOCK_SIZE_K_PACKED: tl.constexpr = BLOCK_SIZE_K // 2
++
++    pid = tl.program_id(axis=0)
++    num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
++    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
++    num_pid_in_group = GROUP_SIZE_M * num_pid_n
++    group_id = pid // num_pid_in_group
++    first_pid_m = group_id * GROUP_SIZE_M
++    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
++    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
++    pid_n = (pid % num_pid_in_group) // group_size_m
++
++    num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
++    if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
++        return
++
++    offs_token_id = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M).to(tl.int64)
++    offs_token = tl.load(sorted_token_ids_ptr + offs_token_id).to(tl.int64)
++    token_mask = offs_token < num_valid_tokens
++
++    off_experts = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
++    if off_experts == -1:
++        write_zeros_to_output(
++            c_ptr,
++            stride_cm,
++            stride_cn,
++            pid_n,
++            N,
++            offs_token,
++            token_mask,
++            BLOCK_SIZE_M,
++            BLOCK_SIZE_N,
++            compute_type,
++        )
++        return
++
++    offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
++    offs_k = tl.arange(0, BLOCK_SIZE_K)
++    offs_k_packed = tl.arange(0, BLOCK_SIZE_K_PACKED)
++
++    a_ptrs = a_ptr + (
++        offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak
++    )
++
++    b_ptrs = (
++        b_ptr
++        + off_experts * stride_be
++        + offs_bn[:, None] * stride_bn
++        + offs_k_packed[None, :] * stride_bk
++    )
++
++    group_size_packed: tl.constexpr = group_size // 2
++
++    w_global_scale = tl.load(w_global_scale_ptr + off_experts).to(tl.float32)
++
++    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
++
++    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
++        if block_k_diviable:
++            a = tl.load(
++                a_ptrs,
++                mask=token_mask[:, None],
++                other=0.0,
++            )
++        else:
++            a = tl.load(
++                a_ptrs,
++                mask=token_mask[:, None] & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
++                other=0.0,
++            )
++
++        if block_k_diviable:
++            raw_bytes = tl.load(b_ptrs)
++        else:
++            kp_mask = offs_k_packed[None, :] < (K // 2) - k * BLOCK_SIZE_K_PACKED
++            raw_bytes = tl.load(b_ptrs, mask=kp_mask, other=0)
++
++        low_nibble = raw_bytes & 0x0F
++        high_nibble = (raw_bytes >> 4) & 0x0F
++
++        low_decoded = _e2m1_inline(low_nibble)
++        high_decoded = _e2m1_inline(high_nibble)
++
++        b_scale_ptrs = (
++            b_scale_ptr
++            + off_experts * stride_bse
++            + offs_bn[:, None] * stride_bsn
++            + ((offs_k_packed[None, :] + BLOCK_SIZE_K_PACKED * k) // group_size_packed)
++            * stride_bsk
++        )
++        if block_k_diviable:
++            b_scale_raw = tl.load(b_scale_ptrs)
++        else:
++            b_scale_raw = tl.load(b_scale_ptrs, mask=kp_mask, other=0.0)
++
++        if SCALES_ARE_FP32:
++            b_scale = b_scale_raw.to(tl.float32)
++        else:
++            b_scale = tl.cast(b_scale_raw, tl.float8e4nv, bitcast=True).to(tl.float32)
++        b_scale = b_scale * w_global_scale
++
++        low_scaled = low_decoded * b_scale
++        high_scaled = high_decoded * b_scale
++
++        b = tl.trans(tl.interleave(low_scaled, high_scaled)).to(compute_type)
++
++        accumulator = tl.dot(a, b, acc=accumulator)
++
++        a_ptrs += BLOCK_SIZE_K * stride_ak
++        b_ptrs += BLOCK_SIZE_K_PACKED * stride_bk
++
++    if MUL_ROUTED_WEIGHT:
++        moe_weight = tl.load(topk_weights_ptr + offs_token, mask=token_mask, other=0)
++        accumulator = accumulator * moe_weight[:, None]
++
++    accumulator = accumulator.to(compute_type)
++
++    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
++    c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
++    c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
++    tl.store(c_ptrs, accumulator, mask=c_mask)
++
++
++def _prepare_nvfp4_moe_block_scales(
++    B_scale: torch.Tensor,
++) -> tuple[torch.Tensor, bool]:
++    """Return (scales_for_kernel, scales_are_fp32).
++
++    SM80 cannot compile Triton ``tl.float8e4nv``; convert FP8 block scales to
++    float32 once before launch. Numerical formula is unchanged.
++    """
++    if _nvfp4_triton_fp8e4nv_supported():
++        if B_scale.dtype == torch.float8_e4m3fn:
++            return B_scale.view(torch.uint8), False
++        return B_scale, False
++
++    if B_scale.dtype == torch.uint8:
++        B_scale = B_scale.view(torch.float8_e4m3fn)
++    return B_scale.to(torch.float32), True
++
++
++def invoke_fused_moe_nvfp4_emulation_kernel(
++    A: torch.Tensor,
++    B: torch.Tensor,
++    C: torch.Tensor,
++    B_scale: torch.Tensor,
++    act_global_scale: torch.Tensor,
++    w_global_scale: torch.Tensor,
++    topk_weights: torch.Tensor | None,
++    sorted_token_ids: torch.Tensor,
++    expert_ids: torch.Tensor,
++    num_tokens_post_padded: torch.Tensor,
++    mul_routed_weight: bool,
++    top_k: int,
++    config: dict[str, Any],
++    compute_type: tl.dtype,
++):
++    """Launch the fused NVFP4 emulation MoE kernel.
++
++    B has shape [E, N, K_packed] where K_packed = K // 2 (two FP4 per byte).
++    B_scale has shape [E, N, K // group_size] in FP8-E4M3 (stored as uint8)
++    or float32 after SM80 pre-conversion.
++    w_global_scale has shape [E] (per-expert scalar).
++    """
++    assert B_scale is not None and B_scale.ndim == 3
++    del act_global_scale  # activations are already QDQ'd externally
++
++    B_scale, scales_are_fp32 = _prepare_nvfp4_moe_block_scales(B_scale)
++
++    N = B.size(1)
++    K = A.size(1)
++
++    M = A.size(0)
++    num_tokens = M * top_k
++
++    EM = sorted_token_ids.size(0)
++    if A.size(0) < config["BLOCK_SIZE_M"]:
++        EM = min(
++            sorted_token_ids.size(0),
++            A.size(0) * top_k * config["BLOCK_SIZE_M"],
++        )
++
++    grid = lambda META: (
++        triton.cdiv(EM, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
++    )
++
++    fused_moe_nvfp4_emulation_kernel[grid](
++        A,
++        B,
++        C,
++        B_scale,
++        w_global_scale,
++        topk_weights,
++        sorted_token_ids,
++        expert_ids,
++        num_tokens_post_padded,
++        N,
++        K,
++        EM,
++        num_tokens,
++        A.stride(0),
++        A.stride(1),
++        # B is [E, N, K//2]: swap N and K strides so kernel indexes [K, N].
++        B.stride(0),
++        B.stride(2),
++        B.stride(1),
++        C.stride(1),
++        C.stride(2),
++        # B_scale is [E, N, K//group]: swap N and K strides likewise.
++        B_scale.stride(0),
++        B_scale.stride(2),
++        B_scale.stride(1),
++        block_k_diviable=K % config["BLOCK_SIZE_K"] == 0,
++        MUL_ROUTED_WEIGHT=mul_routed_weight,
++        top_k=top_k,
++        compute_type=compute_type,
++        group_size=16,
++        SCALES_ARE_FP32=scales_are_fp32,
++        BLOCK_SIZE_M=config["BLOCK_SIZE_M"],
++        BLOCK_SIZE_N=config["BLOCK_SIZE_N"],
++        BLOCK_SIZE_K=config["BLOCK_SIZE_K"],
++        GROUP_SIZE_M=config["GROUP_SIZE_M"],
++    )
++
++
++class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
++    """
++    Extension of TritonExperts to support emulated NVFP4 MoE experts.
++
++    It may be used for NVFP4 models when the device does not have
++    native support for this dtype.
++    """
++
++    def __init__(
++        self,
++        moe_config: FusedMoEConfig,
++        quant_config: FusedMoEQuantConfig,
++    ):
++        super().__init__(moe_config, quant_config)
++        logger.warning_once(
++            "Using Nvfp4QuantizationEmulationTritonExperts MOE backend. This will"
++            " dequantize weights on the fly and may be slower than native"
++            " quantized MOE. Consider using a device with native quantization"
++            " support (e.g. Nvidia Blackwell) for better performance."
++        )
++
++        # Packed NVFP4 weights stay uint8; keep scales for the fused kernel and
++        # clear quant_config weight scales so the BF16 parent path is unused.
++        self.w1_scale_val = self.quant_config.w1_scale
++        self.w2_scale_val = self.quant_config.w2_scale
++
++        self.quant_config._w1.scale = None
++        self.quant_config._w2.scale = None
++
++        self.quantization_emulation = True
++
++    @property
++    def quant_dtype(self) -> torch.dtype | str | None:
++        return "nvfp4"
++
++    @property
++    def expects_unquantized_inputs(self) -> bool:
++        # Prepare/finalize must not QDQ; this expert QDQ's once in apply().
++        return True
++
++    @property
++    def a1_scale(self) -> torch.Tensor:
++        # Used if a parent path consults a1_scale for deferred quant.
++        return self.a1_gscale
++
++    @staticmethod
++    def supports_lora() -> bool:
++        return False
++
++    @staticmethod
++    def is_supported_config(
++        cls: type[mk.FusedMoEExperts],
++        moe_config: FusedMoEConfig,
++        weight_key: QuantKey | None,
++        activation_key: QuantKey | None,
++        activation_format: mk.FusedMoEActivationFormat,
++    ) -> tuple[bool, str | None]:
++        if moe_config.is_lora_enabled:
++            return False, "kernel does not support LoRA"
++        if moe_config.has_bias:
++            return False, "kernel does not support bias"
++
++        return TritonExperts.is_supported_config(
++            cls,
++            moe_config,
++            weight_key,
++            activation_key,
++            activation_format,
++        )
++
++    @staticmethod
++    def _supports_quant_scheme(
++        weight_key: QuantKey | None,
++        activation_key: QuantKey | None,
++    ) -> bool:
++        return (weight_key, activation_key) == (kNvfp4Static, kNvfp4Dynamic)
++
++    def apply(
++        self,
++        output: torch.Tensor,
++        hidden_states: torch.Tensor,
++        w1: torch.Tensor,
++        w2: torch.Tensor,
++        topk_weights: torch.Tensor,
++        topk_ids: torch.Tensor,
++        activation: MoEActivation,
++        global_num_experts: int,
++        expert_map: torch.Tensor | None,
++        a1q_scale: torch.Tensor | None,
++        a2_scale: torch.Tensor | None,
++        workspace13: torch.Tensor,
++        workspace2: torch.Tensor,
++        expert_tokens_meta: mk.ExpertTokensMetadata | None,
++        apply_router_weight_on_input: bool,
++    ):
++        """
++        Apply emulated quantized MoE computation.
++
++        This dequantizes the weights on the fly and applies activation QDQ
++        exactly once per GEMM (W13 and W2).
++        """
++        del a1q_scale, a2_scale, expert_tokens_meta
++        assert w1.dtype == torch.uint8
++        assert w2.dtype == torch.uint8
++        assert hidden_states.is_contiguous()
++        assert hidden_states.dim() == 2
++
++        K = hidden_states.size(-1)
++        assert w1.size(2) * 2 == K, f"Hidden size mismatch: {K} != {w1.size(2) * 2}"
++
++        E, num_tokens, N, _, top_k_num = self.moe_problem_size(
++            hidden_states, w1, w2, topk_ids
++        )
++
++        if global_num_experts == -1:
++            global_num_experts = E
++
++        config = try_get_optimal_moe_config(
++            w1.size(),
++            w2.size(),
++            top_k_num,
++            self.quant_config.config_name(hidden_states.dtype),
++            num_tokens,
++            block_shape=None,
++        )
++
++        if hidden_states.dtype == torch.bfloat16:
++            compute_type = tl.bfloat16
++        elif hidden_states.dtype == torch.float16:
++            compute_type = tl.float16
++        elif hidden_states.dtype == torch.float32:
++            compute_type = tl.float32
++        else:
++            raise ValueError(f"Unsupported compute_type: {hidden_states.dtype}")
++
++        intermediate_cache1 = _resize_cache(workspace2, (num_tokens, top_k_num, N))
++        activation_out_dim = self.adjust_N_for_activation(N, activation)
++        intermediate_cache2 = _resize_cache(
++            workspace13, (num_tokens * top_k_num, activation_out_dim)
++        )
++        intermediate_cache3 = _resize_cache(workspace2, (num_tokens, top_k_num, K))
++
++        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
++            topk_ids,
++            config["BLOCK_SIZE_M"],
++            global_num_experts,
++            expert_map,
++        )
++
++        # Activation NVFP4 QDQ (once for W13).
++        hidden_states_qdq, _ = moe_kernel_quantize_input(
++            A=hidden_states,
++            A_scale=self.quant_config.a1_gscale,
++            quant_dtype="nvfp4",
++            per_act_token_quant=False,
++            quantization_emulation=True,
++        )
++
++        invoke_fused_moe_nvfp4_emulation_kernel(
++            hidden_states_qdq,
++            w1,
++            intermediate_cache1,
++            self.w1_scale_val,
++            self.quant_config.a1_gscale,
++            self.quant_config.g1_alphas,
++            None,  # topk_weights — applied after w2
++            sorted_token_ids,
++            expert_ids,
++            num_tokens_post_padded,
++            False,  # mul_routed_weight
++            top_k_num,
++            config,
++            compute_type=compute_type,
++        )
++
++        self.activation(
++            activation, intermediate_cache2, intermediate_cache1.view(-1, N)
++        )
++
++        # Activation NVFP4 QDQ (once for W2).
++        intermediate_cache2_qdq, _ = moe_kernel_quantize_input(
++            A=intermediate_cache2,
++            A_scale=self.quant_config.a2_gscale,
++            quant_dtype="nvfp4",
++            per_act_token_quant=False,
++            quantization_emulation=True,
++        )
++
++        invoke_fused_moe_nvfp4_emulation_kernel(
++            intermediate_cache2_qdq,
++            w2,
++            intermediate_cache3,
++            self.w2_scale_val,
++            self.quant_config.a2_gscale,
++            self.quant_config.g2_alphas,
++            topk_weights,
++            sorted_token_ids,
++            expert_ids,
++            num_tokens_post_padded,
++            not apply_router_weight_on_input,
++            1,
++            config,
++            compute_type=compute_type,
++        )
++
++        self.moe_sum(intermediate_cache3, output)
+--- a/vllm/model_executor/layers/fused_moe/layer.py
++++ b/vllm/model_executor/layers/fused_moe/layer.py
+@@ -578,6 +578,9 @@
+             )
+             and self._shared_experts is not None
+         )
++        if (vllm_config.additional_config or {}).get("fake_act_quant") == "mxfp4":
++            # The MXFP4 QDQ reference runs routed and shared experts separately.
++            self.use_overlapped = False
+ 
+         self.runner = self._init_runner()
+ 
+--- a/vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
++++ b/vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+@@ -27,6 +27,9 @@
+ from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
+     prepare_nvfp4_moe_layer_for_marlin,
+ )
++from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
++    kE2M1ToFloat_handle,
++)
+ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+     QuantKey,
+ )
+@@ -40,6 +43,7 @@
+     FLASHINFER_CUTEDSL = "FLASHINFER_CUTEDSL"
+     VLLM_CUTLASS = "VLLM_CUTLASS"
+     MARLIN = "MARLIN"
++    EMULATION = "EMULATION"
+ 
+ 
+ FLASHINFER_NVFP4_MOE_BACKENDS = [
+@@ -105,6 +109,12 @@
+         )
+ 
+         return [MarlinExperts]
++    elif backend == NvFp4MoeBackend.EMULATION:
++        from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
++            Nvfp4QuantizationEmulationTritonExperts,
++        )
++
++        return [Nvfp4QuantizationEmulationTritonExperts]
+     else:
+         raise ValueError(f"Unknown NvFP4 MoE backend: {backend.value}")
+ 
+@@ -117,6 +127,7 @@
+         "flashinfer_cutlass": NvFp4MoeBackend.FLASHINFER_CUTLASS,
+         "flashinfer_cutedsl": NvFp4MoeBackend.FLASHINFER_CUTEDSL,
+         "marlin": NvFp4MoeBackend.MARLIN,
++        "emulation": NvFp4MoeBackend.EMULATION,
+     }
+     if backend := mapping.get(runner_backend):
+         return backend
+@@ -137,12 +148,15 @@
+     """
+ 
+     # NOTE: the kernels are selected in the following order.
++    # EMULATION is last so auto still prefers native/Marlin; formal runs
++    # must set moe_backend="emulation" explicitly.
+     AVAILABLE_BACKENDS = [
+         NvFp4MoeBackend.FLASHINFER_TRTLLM,
+         NvFp4MoeBackend.FLASHINFER_CUTEDSL,
+         NvFp4MoeBackend.FLASHINFER_CUTLASS,
+         NvFp4MoeBackend.VLLM_CUTLASS,
+         NvFp4MoeBackend.MARLIN,
++        NvFp4MoeBackend.EMULATION,
+     ]
+ 
+     # NOTE(rob): this is kind of a hack. We need to peak into
+@@ -331,6 +345,34 @@
+             w2_scale_2=w2_scale_2,
+             is_act_and_mul=is_act_and_mul,
+         )
++    elif nvfp4_backend == NvFp4MoeBackend.EMULATION:
++        # Move the E2M1 lookup table to the device now, because
++        # `.to(device)` is not allowed during CUDA graph capture.
++        kE2M1ToFloat_handle.val = kE2M1ToFloat_handle.val.to(w13.device)
++
++        if a13_scale is None or a2_scale is None:
++            raise ValueError(
++                "Activation global scales should not be None, got"
++                f" a13_scale={a13_scale}, a2_scale={a2_scale}"
++            )
++
++        if torch.unique(a13_scale).numel() != 1 or torch.unique(a2_scale).numel() != 1:
++            logger.warning_once(
++                "In NVFP4 linear, the activation global scale for inputs are different"
++                " for MOE w13 (gate_up_proj) layer or MOE w2 (down_proj). Using"
++                " a13_scale = a13_scale.max() and a2_scale = a2_scale.max()."
++            )
++
++        # 1. We take the max following e.g. quantization/utils/flashinfer_fp4_moe.py.
++        # 2. moe_kernel_quantize_input -> ref_nvfp4_quant_dequant
++        # use the inverse scale directly (large global scale).
++        # NOTE: Before this point, `a13_scale` and `a2_scale` are such that:
++        # `FP8_MAX = activation[expert_id].abs().max() * global_scale[expert_id]`,
++        # and `global_scale[expert_id]` are small (~1e-4).
++        # Taking the largest global scale likely results in overflowing the FP8 range
++        # for other experts - other selection strategies may be used.
++        a13_scale = 1.0 / a13_scale.max().to(torch.float32)
++        a2_scale = 1.0 / a2_scale.max().to(torch.float32)
+     else:
+         raise ValueError(f"Unknown NvFp4 backend for MoE: {nvfp4_backend}")
+ 
+@@ -362,6 +404,17 @@
+             w1_scale=w13_scale,
+             w2_scale=w2_scale,
+         )
++    elif backend == NvFp4MoeBackend.EMULATION:
++        # convert_to_nvfp4_moe_kernel_format already applied
++        # a13_scale = 1.0 / a13_scale.max() (and same for a2).
++        return nvfp4_moe_quant_config(
++            g1_alphas=w13_scale_2,
++            g2_alphas=w2_scale_2,
++            a1_gscale=a13_scale,
++            a2_gscale=a2_scale,
++            w1_scale=w13_scale,
++            w2_scale=w2_scale,
++        )
+ 
+     # Pass w13_scale_2 / w2_scale_2 directly as g1/g2_alphas.
+     # The expert's process_weights_after_loading will fuse activation
+--- a/vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py
++++ b/vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py
+@@ -59,6 +59,16 @@
+ 
+     def __init__(self, moe: FusedMoEConfig):
+         super().__init__(moe)
++        from vllm.config import get_current_vllm_config_or_none
++
++        vllm_config = get_current_vllm_config_or_none()
++        additional_config = (
++            getattr(vllm_config, "additional_config", {})
++            if vllm_config is not None
++            else {}
++        ) or {}
++        self.hif4_runtime_spec_path = additional_config.get("hif4_runtime_spec_path")
++        self.fake_act_quant = additional_config.get("fake_act_quant", "none")
+         self.unquantized_backend = select_unquantized_moe_backend(
+             moe_config=self.moe,
+             use_ep=self.moe.moe_parallel_config.use_ep,
+@@ -298,6 +308,25 @@
+         topk_ids: torch.Tensor,
+         shared_experts_input: torch.Tensor | None,
+     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
++        from vllm.model_executor.layers.quantization import hif4_runtime
++
++        spec = hif4_runtime.current_hif4_runtime_spec(self.hif4_runtime_spec_path)
++        if spec is not None:
++            if spec.get("variant") in {"direct", "fusable", "r64", "fusable_r64"}:
++                from vllm.model_executor.layers.fused_moe.experts.hif4_emulation_moe import (
++                    apply_hif4_fused_moe,
++                )
++
++                hif4_runtime.trace_hif4_runtime_event("moe_apply", variant=spec.get("variant"))
++                return apply_hif4_fused_moe(x, layer.w13_weight, layer.w2_weight, topk_weights, topk_ids)
++        if self.fake_act_quant == "mxfp4":
++            from vllm.model_executor.layers.fused_moe.experts.hif4_emulation_moe import (
++                apply_mxfp4_fused_moe,
++            )
++
++            return apply_mxfp4_fused_moe(
++                x, layer.w13_weight, layer.w2_weight, topk_weights, topk_ids
++            )
+         return self.forward(
+             layer=layer,
+             x=x,
+--- a/vllm/model_executor/layers/fused_moe/utils.py
++++ b/vllm/model_executor/layers/fused_moe/utils.py
+@@ -21,6 +21,9 @@
+ )
+ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+     mxfp8_e4m3_quantize,
++)
++from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
++    ref_nvfp4_quant_dequant,
+ )
+ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
+     per_tensor_dequantize,
+@@ -246,6 +249,7 @@
+     block_shape: list[int] | None = None,
+     is_fp4_scale_swizzled: bool = True,
+     ocp_mx_scheme: str | None = None,
++    quantization_emulation: bool = False,
+ ) -> tuple[torch.Tensor, torch.Tensor | None]:
+     # Handle OCP MX scheme that requires QDQ (quantize-dequantize) for emulation
+     if ocp_mx_scheme is not None:
+@@ -271,7 +275,13 @@
+     elif quant_dtype == torch.int8:
+         return _int8_quantize(A, A_scale, per_act_token_quant, block_shape)
+     elif quant_dtype == "nvfp4":
+-        return _nvfp4_quantize(A, A_scale, is_sf_swizzled_layout=is_fp4_scale_swizzled)
++        if not quantization_emulation:
++            return _nvfp4_quantize(
++                A, A_scale, is_sf_swizzled_layout=is_fp4_scale_swizzled
++            )
++        assert A_scale is not None
++        A = ref_nvfp4_quant_dequant(A, A_scale, block_size=16)
++        return A, None
+     elif quant_dtype == "mxfp4":
+         return _mxfp4_quantize(A, A_scale, per_act_token_quant, block_shape)
+     elif quant_dtype == "mxfp8":
+--- a/vllm/model_executor/layers/linear.py
++++ b/vllm/model_executor/layers/linear.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ import itertools
++import os
+ from abc import abstractmethod
+ 
+ import torch
+@@ -21,6 +22,8 @@
+ from vllm.model_executor.layers.batch_invariant import (
+     linear_batch_invariant,
+ )
++from vllm.model_executor.layers.quantization import hif4_fake, hif4_runtime
++from NVFP4.torch_fake import fake_quant_nvfp4_activation
+ from vllm.model_executor.layers.quantization.base_config import (
+     QuantizationConfig,
+     QuantizeMethodBase,
+@@ -181,6 +184,213 @@
+ 
+ class UnquantizedLinearMethod(LinearMethodBase):
+     """Linear method without quantization."""
++
++    _NVF4_ACTIVATION_SCALE_CACHE: dict[str, dict[str, torch.Tensor]] = {}
++    _NVF4_FUSED_PREFIX_SUFFIXES = {
++        "qkv_proj": ("q_proj", "k_proj", "v_proj"),
++        "gate_up_proj": ("gate_proj", "up_proj"),
++        "in_proj_qkvz": ("in_proj_qkv", "in_proj_z"),
++        "in_proj_ba": ("in_proj_b", "in_proj_a"),
++    }
++
++    def __init__(self):
++        super().__init__()
++        from vllm.config import get_current_vllm_config_or_none
++
++        vllm_config = get_current_vllm_config_or_none()
++        additional_config = (
++            getattr(vllm_config, "additional_config", {})
++            if vllm_config is not None
++            else {}
++        ) or {}
++
++        self.hif4_runtime_spec_path = additional_config.get("hif4_runtime_spec_path")
++        self.fake_act_quant = additional_config.get("fake_act_quant", "none")
++        if self.fake_act_quant not in ("none", "hif4", "nvfp4", "hif4-1", "mxfp4"):
++            raise ValueError(f"Unsupported fake_act_quant: {self.fake_act_quant}")
++        self.hif4_fake_act = self.fake_act_quant in ("hif4", "hif4-1", "mxfp4")
++        self.nvf4_fake_act = self.fake_act_quant == "nvfp4"
++        self.nvf4_activation_scales_path = additional_config.get(
++            "nvf4_activation_scales_path"
++        )
++        raw_exclude = additional_config.get("fake_act_quant_exclude", ["lm_head"])
++        if raw_exclude is None:
++            raw_exclude = ["lm_head"]
++        if isinstance(raw_exclude, str):
++            raw_exclude = [x.strip() for x in raw_exclude.split(",") if x.strip()]
++        self.fake_act_quant_exclude = list(raw_exclude)
++        if self.nvf4_fake_act:
++            if not self.nvf4_activation_scales_path:
++                raise ValueError(
++                    "fake_act_quant=nvfp4 requires nvf4_activation_scales_path."
++                )
++            if not os.path.isfile(self.nvf4_activation_scales_path):
++                raise FileNotFoundError(
++                    "NVFP4 activation scale file not found: "
++                    f"{self.nvf4_activation_scales_path}"
++                )
++
++        # Input-only dynamic block sparse (accuracy study; TP=1 eager path).
++        self.dynamic_input_sparse_method = str(
++            additional_config.get("dynamic_input_sparse_method", "none")
++        )
++        self.dynamic_input_sparse_cfg = None
++        if self.dynamic_input_sparse_method != "none":
++            if self.fake_act_quant != "none":
++                raise ValueError(
++                    "dynamic input sparsity cannot be combined with "
++                    f"fake_act_quant={self.fake_act_quant}"
++                )
++            import sys as _sys
++            from pathlib import Path as _Path
++
++            # Ensure repo root is importable when vLLM runs from site-packages/editable.
++            _repo_root = _Path(__file__).resolve().parents[5]
++            if str(_repo_root) not in _sys.path:
++                _sys.path.insert(0, str(_repo_root))
++            from Block_Sparse.dynamic_input_sparse.config import (  # noqa: E402
++                config_from_additional,
++            )
++
++            self.dynamic_input_sparse_cfg = config_from_additional(additional_config)
++            from Block_Sparse.dynamic_input_sparse.telemetry import (  # noqa: E402
++                maybe_enable_from_additional,
++            )
++
++            # Enable in this process (vLLM worker), not only the driver.
++            maybe_enable_from_additional(additional_config)
++            if vllm_config is not None:
++                tp = getattr(
++                    getattr(vllm_config, "parallel_config", None),
++                    "tensor_parallel_size",
++                    1,
++                )
++                from Block_Sparse.dynamic_input_sparse.vllm_adapter import (  # noqa: E402
++                    validate_parallelism_for_dynamic_input,
++                )
++
++                validate_parallelism_for_dynamic_input(
++                    tensor_parallel_size=int(tp or 1),
++                    method=self.dynamic_input_sparse_method,
++                )
++
++    @staticmethod
++    def _prefix_matches_exclude(prefix: str, exclude: str) -> bool:
++        if prefix == exclude or prefix.endswith("." + exclude):
++            return True
++        # vLLM fuses gate/up into gate_up_proj; shared input cannot be half-skipped.
++        if exclude in ("gate_proj", "up_proj") and (
++            prefix == "gate_up_proj" or prefix.endswith(".gate_up_proj")
++        ):
++            return True
++        return False
++
++    def _skip_fake_act(self, layer: torch.nn.Module) -> bool:
++        prefix = getattr(layer, "prefix", "")
++        if (
++            prefix == "lm_head"
++            or prefix.endswith(".lm_head")
++            or ".lm_head." in prefix
++        ):
++            return True
++        excludes = getattr(self, "fake_act_quant_exclude", ["lm_head"])
++        return any(self._prefix_matches_exclude(prefix, ex) for ex in excludes)
++
++    def _skip_nvf4_fake_act(self, layer: torch.nn.Module) -> bool:
++        prefix = getattr(layer, "prefix", "")
++        return self._skip_fake_act(layer) or ".linear_attn." in prefix
++
++    @classmethod
++    def _load_nvf4_activation_scales(cls, path: str) -> dict[str, torch.Tensor]:
++        path = os.path.abspath(path)
++        if path in cls._NVF4_ACTIVATION_SCALE_CACHE:
++            return cls._NVF4_ACTIVATION_SCALE_CACHE[path]
++
++        from safetensors import safe_open
++
++        scales: dict[str, torch.Tensor] = {}
++        with safe_open(path, framework="pt", device="cpu") as handle:
++            for key in handle.keys():
++                tensor = handle.get_tensor(key)
++                if tensor.numel() != 1:
++                    raise ValueError(
++                        "NVFP4 activation scale must be scalar: "
++                        f"{key} has shape {tuple(tensor.shape)}"
++                    )
++                scales[key] = tensor.reshape(()).to(torch.float32).contiguous()
++        cls._NVF4_ACTIVATION_SCALE_CACHE[path] = scales
++        return scales
++
++    @staticmethod
++    def _nvf4_key_candidates(prefix: str) -> list[str]:
++        key_prefixes = [prefix]
++        if prefix.startswith("model.layers."):
++            key_prefixes.append(
++                "model.language_model.layers."
++                + prefix[len("model.layers.") :]
++            )
++        return [f"{key_prefix}.input_global_scale" for key_prefix in key_prefixes]
++
++    @classmethod
++    def _nvf4_scale_prefixes(cls, prefix: str) -> tuple[str, ...]:
++        for fused_suffix, shard_suffixes in cls._NVF4_FUSED_PREFIX_SUFFIXES.items():
++            marker = f".{fused_suffix}"
++            if prefix.endswith(marker):
++                base = prefix[: -len(fused_suffix)]
++                return tuple(f"{base}{suffix}" for suffix in shard_suffixes)
++        return (prefix,)
++
++    @classmethod
++    def _find_nvf4_scale_for_prefix(
++        cls,
++        scales: dict[str, torch.Tensor],
++        prefix: str,
++    ) -> torch.Tensor:
++        candidates = cls._nvf4_key_candidates(prefix)
++        found = [(key, scales[key]) for key in candidates if key in scales]
++        if not found:
++            raise ValueError(
++                "Missing NVFP4 activation scale for linear layer prefix "
++                f"{prefix}. Tried keys: {candidates}"
++            )
++        first_key, first_value = found[0]
++        for key, value in found[1:]:
++            if not torch.equal(value, first_value):
++                raise ValueError(
++                    "Conflicting NVFP4 activation scales for linear layer prefix "
++                    f"{prefix}: {first_key} and {key}"
++                )
++        return first_value
++
++    def _get_nvf4_input_global_scale(self, layer: torch.nn.Module) -> torch.Tensor:
++        prefix = getattr(layer, "prefix", "")
++        if not prefix:
++            raise ValueError("NVFP4 activation scale lookup requires layer.prefix.")
++
++        assert self.nvf4_activation_scales_path is not None
++        scales = self._load_nvf4_activation_scales(self.nvf4_activation_scales_path)
++        scale_values = [
++            self._find_nvf4_scale_for_prefix(scales, scale_prefix)
++            for scale_prefix in self._nvf4_scale_prefixes(prefix)
++        ]
++        first_value = scale_values[0]
++        for value in scale_values[1:]:
++            if not torch.equal(value, first_value):
++                raise ValueError(
++                    "Fused NVFP4 activation scales must be identical for "
++                    f"linear layer prefix {prefix}."
++                )
++        return first_value
++
++    def _setup_nvf4_fake_act(self, layer: torch.nn.Module) -> None:
++        if not self.nvf4_fake_act or self._skip_nvf4_fake_act(layer):
++            return
++        input_global_scale = self._get_nvf4_input_global_scale(layer)
++        layer.register_buffer(
++            "_nvf4_input_global_scale",
++            input_global_scale.reshape(()),
++            persistent=False,
++        )
+ 
+     def create_weights(
+         self,
+@@ -210,8 +420,25 @@
+ 
+         layer.register_parameter("weight", weight)
+         set_weight_attrs(weight, extra_weight_attrs)
++        self._setup_nvf4_fake_act(layer)
+ 
+     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        if self.nvf4_fake_act and not self._skip_nvf4_fake_act(layer):
++            if not hasattr(layer, "_nvf4_input_global_scale"):
++                raise ValueError(
++                    "NVFP4 fake activation scale was not initialized for "
++                    f"linear layer prefix {getattr(layer, 'prefix', '')}."
++                )
++            layer._nvf4_input_global_scale = layer._nvf4_input_global_scale.to(
++                device=layer.weight.device,
++                dtype=torch.float32,
++            )
++        if getattr(self, "dynamic_input_sparse_cfg", None) is not None:
++            from Block_Sparse.dynamic_input_sparse.vllm_adapter import (  # noqa: E402
++                setup_dynamic_input_sparse_for_layer,
++            )
++
++            setup_dynamic_input_sparse_for_layer(layer, self.dynamic_input_sparse_cfg)
+         if current_platform.is_cpu():
+             from vllm.model_executor.layers.utils import dispatch_cpu_unquantized_gemm
+ 
+@@ -223,6 +450,79 @@
+         x: torch.Tensor,
+         bias: torch.Tensor | None = None,
+     ) -> torch.Tensor:
++        prefix = getattr(layer, "prefix", "")
++        runtime_spec = hif4_runtime.current_hif4_runtime_spec(
++            self.hif4_runtime_spec_path
++        )
++        if (
++            runtime_spec is not None
++            and hif4_runtime.algorithm_variant(runtime_spec) == "online"
++            and prefix.endswith(".qkv_proj")
++        ):
++            if self.hif4_fake_act or self.nvf4_fake_act:
++                raise ValueError(
++                    "Online HiF4 QKV runtime cannot be combined with an extra "
++                    "fake_act_quant pass"
++                )
++            q_x, k_x, v_x = hif4_runtime.apply_online_qkv_hif4_runtime(
++                prefix, x, self.hif4_runtime_spec_path
++            )
++            sizes = list(getattr(layer, "output_partition_sizes", ()))
++            if len(sizes) != 3 or sum(sizes) != int(layer.weight.shape[0]):
++                raise ValueError(
++                    "Online HiF4 QKV requires three local output partitions, got "
++                    f"{sizes} for weight {tuple(layer.weight.shape)}"
++                )
++            gemm = dispatch_unquantized_gemm()
++            outputs = []
++            offset = 0
++            for branch_x, size in zip((q_x, k_x, v_x), sizes):
++                next_offset = offset + int(size)
++                branch_bias = None if bias is None else bias[offset:next_offset]
++                outputs.append(
++                    gemm(
++                        layer,
++                        branch_x,
++                        layer.weight[offset:next_offset],
++                        branch_bias,
++                    )
++                )
++                offset = next_offset
++            return torch.cat(outputs, dim=-1)
++
++        if self.hif4_fake_act and not self._skip_fake_act(layer):
++            if self.fake_act_quant == "hif4":
++                x = hif4_fake.hif4_fake_quantize_hifx4(x)
++            elif self.fake_act_quant == "hif4-1":
++                x = hif4_fake.hif4_fake_quantize_hifx4_1(x)
++            elif self.fake_act_quant == "mxfp4":
++                x = hif4_fake.mxfp4_fake_quantize(x)
++            else:
++                raise ValueError(f"Unsupported HiF4 fake_act_quant: {self.fake_act_quant}")
++        if self.nvf4_fake_act and not self._skip_nvf4_fake_act(layer):
++            input_global_scale = layer._nvf4_input_global_scale
++            if input_global_scale.device != x.device:
++                raise ValueError(
++                    "NVFP4 activation scale must be on the same device as "
++                    f"the input. Got scale on {input_global_scale.device} "
++                    f"and input on {x.device}."
++                )
++            x = fake_quant_nvfp4_activation(
++                x,
++                input_global_scale,
++                output_dtype=x.dtype,
++            )
++        x = hif4_runtime.apply_dense_hif4_runtime(
++            getattr(layer, "prefix", ""),
++            x,
++            self.hif4_runtime_spec_path,
++        )
++        if getattr(self, "dynamic_input_sparse_cfg", None) is not None:
++            from Block_Sparse.dynamic_input_sparse.vllm_adapter import (  # noqa: E402
++                mask_linear_input,
++            )
++
++            x = mask_linear_input(layer, x, self.dynamic_input_sparse_cfg)
+         if envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda_alike():
+             return linear_batch_invariant(x, layer.weight, bias)
+         return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)
+--- a/vllm/model_executor/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_nvfp4.py
++++ b/vllm/model_executor/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_nvfp4.py
+@@ -5,13 +5,10 @@
+ import torch
+ from torch.nn.parameter import Parameter
+ 
++from vllm.logger import init_logger
++from vllm.model_executor.kernels.linear.nvfp4.select import init_nvfp4_linear_kernel
+ from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
+     CompressedTensorsScheme,
+-)
+-from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
+-    apply_nvfp4_linear,
+-    convert_to_nvfp4_linear_kernel_format,
+-    select_nvfp4_linear_backend,
+ )
+ from vllm.model_executor.parameter import (
+     GroupQuantScaleParameter,
+@@ -19,12 +16,14 @@
+     PerTensorScaleParameter,
+ )
+ 
++logger = init_logger(__name__)
++
+ __all__ = ["CompressedTensorsW4A4Fp4"]
+ 
+ 
+ class CompressedTensorsW4A4Fp4(CompressedTensorsScheme):
+     def __init__(self):
+-        self.backend = select_nvfp4_linear_backend()
++        self.kernel = init_nvfp4_linear_kernel()
+         self.group_size = 16
+ 
+     @classmethod
+@@ -89,7 +88,25 @@
+         # Rename CT checkpoint names to standardized names
+         layer.weight = layer.weight_packed
+         del layer.weight_packed
++
++        if torch.unique(layer.weight_global_scale).numel() != 1:
++            logger.warning_once(
++                "In NVFP4 linear, the weight global scale is different"
++                " for parallel layers (e.g. q_proj, k_proj, v_proj). This "
++                " will likely result in reduced accuracy. Please verify the model"
++                " accuracy. Consider using a checkpoint with a shared global NVFP4"
++                " scale for fused layers."
++            )
++
+         # Process global scales (CT stores as divisors, i.e. 1/scale)
++        if torch.unique(layer.input_global_scale).numel() != 1:
++            logger.warning_once(
++                "In NVFP4 linear, the input global scale is different"
++                " for parallel layers (e.g. q_proj, k_proj, v_proj). This "
++                " will likely result in reduced accuracy. Please verify the model"
++                " accuracy. Consider using a checkpoint with a shared global NVFP4"
++                " scale for fused layers."
++            )
+         input_global_scale_inv = layer.input_global_scale.max().to(torch.float32)
+         layer.input_global_scale = Parameter(
+             (1.0 / input_global_scale_inv).to(torch.float32), requires_grad=False
+@@ -108,7 +125,7 @@
+         )
+ 
+         # Convert layer to NVFP4 linear kernel format
+-        convert_to_nvfp4_linear_kernel_format(self.backend, layer)
++        self.kernel.process_weights_after_loading(layer)
+ 
+     def apply_weights(
+         self,
+@@ -116,9 +133,4 @@
+         x: torch.Tensor,
+         bias: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+-        return apply_nvfp4_linear(
+-            backend=self.backend,
+-            layer=layer,
+-            x=x,
+-            bias=bias,
+-        )
++        return self.kernel.apply_weights(layer=layer, x=x, bias=bias)
+--- /dev/null
++++ b/vllm/model_executor/layers/quantization/hif4_fake.py
+@@ -0,0 +1,133 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++import sys
++from pathlib import Path
++
++import torch  # [hif4 quant]
++import torch.nn.functional as F  # [hif4 quant]
++
++from vllm.utils.torch_utils import direct_register_custom_op
++
++
++_REPO_ROOT = Path(__file__).resolve().parents[6]
++if str(_REPO_ROOT) not in sys.path:
++    sys.path.insert(0, str(_REPO_ROOT))
++
++from HiFloat4.hif4_gpu.quant_cy import QType, quant_dequant_float
++
++
++_MXFP4_QTYPE = QType("mxfp4").dim(-1)
++
++
++def _mxfp4_fake_quantize_cuda(x: torch.Tensor) -> torch.Tensor:
++    work = x if x.is_contiguous() else x.contiguous()
++    return quant_dequant_float(work, _MXFP4_QTYPE, force_fp32=True)
++
++
++def _mxfp4_fake_quantize_fake(x: torch.Tensor) -> torch.Tensor:
++    return torch.empty_like(x)
++
++
++direct_register_custom_op(
++    op_name="hif4_mxfp4_fake_quantize",
++    op_func=_mxfp4_fake_quantize_cuda,
++    mutates_args=[],
++    fake_impl=_mxfp4_fake_quantize_fake,
++)
++
++
++def mxfp4_fake_quantize(x: torch.Tensor) -> torch.Tensor:
++    """Apply MXFP4 E2M1 QDQ in independent groups of 32 values."""
++    if not x.is_cuda:
++        raise ValueError("MXFP4 activation fake quantization requires a CUDA tensor.")
++    return torch.ops.vllm.hif4_mxfp4_fake_quantize(x)
++
++
++def hif4_fake_quantize_hifx4(x: torch.Tensor) -> torch.Tensor:  # [hif4 quant]
++    """Apply HiF4 hifx4 QDQ, using the Triton kernel on CUDA."""  # [hif4 quant]
++    if x.is_cuda:  # [hif4 quant]
++        from vllm.model_executor.layers.quantization.hif4_triton import (  # [hif4 quant]
++            hif4_quantize_hifx4_triton,  # [hif4 quant]
++        )  # [hif4 quant]
++
++        return hif4_quantize_hifx4_triton(x)  # [hif4 quant]
++    return _hif4_fake_quantize_hifx4_torch(x)  # [hif4 quant]
++
++
++def _hif4_fake_quantize_hifx4_torch(x: torch.Tensor) -> torch.Tensor:  # [hif4 quant]
++    """PyTorch reference for HiF4 hifx4 fake quant-dequant."""  # [hif4 quant]
++    orig_dtype = x.dtype  # [hif4 quant]
++    orig_cols = x.shape[-1]  # [hif4 quant]
++    pad_cols = (64 - orig_cols % 64) % 64  # [hif4 quant]
++    work = x if x.is_contiguous() else x.contiguous()  # [hif4 quant]
++    if pad_cols > 0:  # [hif4 quant]
++        work = F.pad(work, (0, pad_cols), value=0.0)  # [hif4 quant]
++    work_fp32 = work.float()  # [hif4 quant]
++    grouped = work_fp32.unflatten(-1, (-1, 8, 2, 4))  # [hif4 quant]
++    unsigned = torch.abs(grouped)  # [hif4 quant]
++    sign = torch.sign(grouped)  # [hif4 quant]
++    max_lv3 = torch.max(unsigned, dim=-1, keepdim=True)[0]  # [hif4 quant]
++    max_lv2 = torch.max(max_lv3, dim=-2, keepdim=True)[0]  # [hif4 quant]
++    max_lv1 = torch.max(max_lv2, dim=-3, keepdim=True)[0]  # [hif4 quant]
++    div7 = (torch.ones_like(max_lv1) / 7.0).to(torch.bfloat16).float()  # [hif4 quant]
++    scale_factor = (max_lv1 * div7).to(torch.bfloat16).float()  # [hif4 quant]
++    scale_factor = scale_factor.clamp(min=2 ** (-48), max=49152)  # [hif4 quant]
++    exp_sf = torch.floor(torch.log2(scale_factor))  # [hif4 quant]
++    mant_sf = scale_factor / torch.exp2(exp_sf) * 2**7  # [hif4 quant]
++    scale_factor = torch.round(mant_sf) / 2**7 * torch.exp2(exp_sf)  # [hif4 quant]
++    exp_sf = torch.floor(torch.log2(scale_factor))  # [hif4 quant]
++    scale_factor = (  # [hif4 quant]
++        torch.round(scale_factor * torch.exp2(2 - exp_sf))  # [hif4 quant]
++        * torch.exp2(exp_sf - 2)  # [hif4 quant]
++    )  # [hif4 quant]
++    rec_sf = (1.0 / scale_factor).to(torch.bfloat16).float()  # [hif4 quant]
++    scale_lv2 = torch.exp2(  # [hif4 quant]
++        torch.floor((max_lv2 * rec_sf).clamp(0, 4) / 4)  # [hif4 quant]
++    )  # [hif4 quant]
++    scale_lv3 = torch.exp2(  # [hif4 quant]
++        torch.floor(((max_lv3 * rec_sf / scale_lv2).clamp(0, 2)) / 2)  # [hif4 quant]
++    )  # [hif4 quant]
++    mant = unsigned / scale_lv2 / scale_lv3 * rec_sf  # [hif4 quant]
++    mant = torch.floor(mant * 2**2 + 0.5) / 2**2  # [hif4 quant]
++    mant = torch.clamp(mant, max=2 - 2**-2)  # [hif4 quant]
++    out = sign * mant * scale_lv2 * scale_lv3 * scale_factor  # [hif4 quant]
++    out = out.flatten(-4, -1)  # [hif4 quant]
++    if pad_cols > 0:  # [hif4 quant]
++        out = out[..., :orig_cols]  # [hif4 quant]
++    return out.to(orig_dtype)  # [hif4 quant]
++
++
++def hif4_fake_quantize_hifx4_1(x: torch.Tensor) -> torch.Tensor:
++    """Apply hif4-1 fake quant-dequant along the last dimension."""
++    orig_dtype = x.dtype
++    orig_cols = x.shape[-1]
++    pad_cols = (64 - orig_cols % 64) % 64
++    work = x if x.is_contiguous() else x.contiguous()
++    if pad_cols > 0:
++        work = F.pad(work, (0, pad_cols), value=0.0)
++
++    work_fp32 = work.float()
++    grouped = work_fp32.unflatten(-1, (-1, 64))
++    unsigned = torch.abs(grouped)
++    sign = torch.sign(grouped)
++    max_abs = torch.max(unsigned, dim=-1, keepdim=True)[0]
++
++    div = (torch.ones_like(max_abs) / 1.75).to(torch.bfloat16).float()
++    scale_factor = (max_abs * div).to(torch.bfloat16).float()
++    scale_factor = scale_factor.clamp(min=2 ** (-48), max=49152)
++    exp_sf = torch.floor(torch.log2(scale_factor))
++    scale_factor = (
++        torch.round(scale_factor * torch.exp2(2 - exp_sf))
++        * torch.exp2(exp_sf - 2)
++    )
++
++    rec_sf = (1.0 / scale_factor).to(torch.bfloat16).float()
++    mant = unsigned * rec_sf
++    mant = torch.floor(mant * 2**2 + 0.5) / 2**2
++    mant = torch.clamp(mant, max=1.75)
++    out = sign * mant * scale_factor
++    out = out.flatten(-2, -1)
++    if pad_cols > 0:
++        out = out[..., :orig_cols]
++    return out.to(orig_dtype)
+--- /dev/null
++++ b/vllm/model_executor/layers/quantization/hif4_runtime.py
+@@ -0,0 +1,288 @@
++"""Sidecar-aware HiF4 runtime helpers for unquantized vLLM layers."""
++
++from __future__ import annotations
++
++import os
++import re
++from pathlib import Path
++from typing import Any
++
++import torch
++
++from vllm.config import get_current_vllm_config_or_none
++from vllm.model_executor.layers.quantization import hif4_fake
++
++_SIDECAR_CACHE: dict[str, dict[str, Any]] = {}
++_DEVICE_SCALE_CACHE: dict[tuple[Any, ...], torch.Tensor] = {}
++_CURRENT_LAYER_BY_DEVICE: dict[str, int] = {}
++_TRACE_SEEN: set[tuple[str, str]] = set()
++_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
++_HIF4_RUNTIME_ABI_VERSION = 3
++
++
++def _shard_last_dim_for_tp(scale: torch.Tensor, expected_cols: int) -> torch.Tensor:
++    """Slice Online D to the local TP shard of a row-parallel input dim.
++
++    o_proj / expert-down activations are sharded on the last dim under TP>1, but
++    the sidecar stores the full-width D. Match the local activation width.
++    """
++    full = int(scale.shape[-1])
++    if full == expected_cols:
++        return scale
++    from vllm.distributed import (
++        get_tensor_model_parallel_rank,
++        get_tensor_model_parallel_world_size,
++    )
++
++    tp_size = int(get_tensor_model_parallel_world_size())
++    tp_rank = int(get_tensor_model_parallel_rank())
++    if tp_size <= 1 or full != expected_cols * tp_size:
++        raise ValueError(
++            "Online D last-dim incompatible with TP shard: "
++            f"full={full} expected_cols={expected_cols} tp_size={tp_size}"
++        )
++    return scale.narrow(-1, tp_rank * expected_cols, expected_cols).contiguous()
++
++
++def trace_hif4_runtime_event(event: str, **fields: Any) -> None:
++    trace_path = os.environ.get("HIF4_RUNTIME_TRACE_JSONL")
++    if not trace_path:
++        return
++    key = (event, str(fields.get("path") or fields.get("prefix") or ""))
++    if key in _TRACE_SEEN:
++        return
++    _TRACE_SEEN.add(key)
++    import json
++    import time
++
++    record = {"event": event, "pid": os.getpid(), "time": time.time(), **fields}
++    with open(trace_path, "a", encoding="utf-8") as f:
++        f.write(json.dumps(record, sort_keys=True) + "\n")
++
++
++def _sidecar_path_from_config(path: str | os.PathLike[str] | None = None) -> str | None:
++    if path not in (None, ""):
++        return os.path.abspath(os.fspath(path))
++    cfg = get_current_vllm_config_or_none()
++    additional = (getattr(cfg, "additional_config", {}) if cfg is not None else {}) or {}
++    cfg_path = additional.get("hif4_runtime_spec_path")
++    env_path = os.environ.get("HIF4_RUNTIME_SPEC_PATH")
++    selected = cfg_path if cfg_path not in (None, "") else env_path
++    return None if selected in (None, "") else os.path.abspath(str(selected))
++
++
++def load_hif4_runtime_spec(path: str | os.PathLike[str]) -> dict[str, Any]:
++    resolved = os.path.abspath(os.fspath(path))
++    if resolved not in _SIDECAR_CACHE:
++        if not Path(resolved).is_file():
++            raise FileNotFoundError(f"HiF4 runtime sidecar not found: {resolved}")
++        loaded = torch.load(resolved, map_location="cpu", weights_only=False)
++        algorithm = loaded.get("algorithm_variant", loaded.get("variant"))
++        variant = loaded.get("variant")
++        requires_current_abi = algorithm == "online" or variant in {
++            "r64",
++            "fusable",
++            "fusable_r64",
++        }
++        if requires_current_abi:
++            got_abi = int(loaded.get("runtime_abi_version", -1))
++            if got_abi != _HIF4_RUNTIME_ABI_VERSION:
++                raise RuntimeError(
++                    "obsolete HiF4 runtime sidecar; E2/E3-E7 require the optimized "
++                    f"runtime ABI {_HIF4_RUNTIME_ABI_VERSION}, got {got_abi} at {resolved}. "
++                    "Re-materialize before evaluation."
++                )
++        _SIDECAR_CACHE[resolved] = loaded
++        trace_hif4_runtime_event(
++            "sidecar_load", path=resolved, variant=loaded.get("variant")
++        )
++    return _SIDECAR_CACHE[resolved]
++
++
++def current_hif4_runtime_spec(
++    path: str | os.PathLike[str] | None = None,
++) -> dict[str, Any] | None:
++    resolved = _sidecar_path_from_config(path)
++    if resolved is None:
++        return None
++    return load_hif4_runtime_spec(resolved)
++
++
++def layer_index_from_prefix(prefix: str) -> int:
++    match = _LAYER_RE.search(prefix)
++    if match is None:
++        raise ValueError(f"cannot resolve transformer layer index from prefix={prefix!r}")
++    return int(match.group(1))
++
++
++def algorithm_variant(spec: dict[str, Any]) -> str | None:
++    return spec.get("algorithm_variant", spec.get("variant"))
++
++
++def set_current_layer(device: torch.device, layer_idx: int) -> None:
++    _CURRENT_LAYER_BY_DEVICE[str(device)] = int(layer_idx)
++
++
++def current_layer(device: torch.device) -> int:
++    key = str(device)
++    if key not in _CURRENT_LAYER_BY_DEVICE:
++        raise RuntimeError(f"Online HiF4 MoE has no current decoder layer for {device}")
++    return _CURRENT_LAYER_BY_DEVICE[key]
++
++
++def _online_scale(
++    spec: dict[str, Any],
++    resolved_path: str,
++    layer_idx: int,
++    name: str,
++    device: torch.device,
++    *,
++    expected_cols: int | None = None,
++) -> torch.Tensor:
++    scales = spec.get("online_activation_scale") or {}
++    layer_scales = scales.get(str(layer_idx), scales.get(layer_idx))
++    if layer_scales is None:
++        raise KeyError(f"Online HiF4 sidecar has no scales for layer {layer_idx}")
++    value = layer_scales.get(name)
++    if value is None:
++        raise KeyError(f"Online HiF4 sidecar layer {layer_idx} has no {name}")
++    key = (resolved_path, str(device), layer_idx, name, expected_cols)
++    cached = _DEVICE_SCALE_CACHE.get(key)
++    if cached is None:
++        cached = value.to(device=device, dtype=torch.float32).contiguous()
++        if expected_cols is not None:
++            cached = _shard_last_dim_for_tp(cached, int(expected_cols))
++        _DEVICE_SCALE_CACHE[key] = cached
++    return cached
++
++
++def online_moe_scales_by_layer(
++    layer_idx: int,
++    device: torch.device,
++    path: str | os.PathLike[str] | None = None,
++    *,
++    hidden_cols: int | None = None,
++    down_cols: int | None = None,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
++    resolved = _sidecar_path_from_config(path)
++    if resolved is None:
++        raise RuntimeError("Online HiF4 MoE requires hif4_runtime_spec_path")
++    spec = load_hif4_runtime_spec(resolved)
++    if algorithm_variant(spec) != "online":
++        raise ValueError(f"expected Online HiF4 sidecar, got {algorithm_variant(spec)!r}")
++    return (
++        _online_scale(
++            spec, resolved, int(layer_idx), "d_gate", device, expected_cols=hidden_cols
++        ),
++        _online_scale(
++            spec, resolved, int(layer_idx), "d_up", device, expected_cols=hidden_cols
++        ),
++        _online_scale(
++            spec, resolved, int(layer_idx), "d_down", device, expected_cols=down_cols
++        ),
++        spec,
++    )
++
++
++def online_moe_scales(
++    prefix: str,
++    device: torch.device,
++    path: str | os.PathLike[str] | None = None,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
++    return online_moe_scales_by_layer(
++        layer_index_from_prefix(prefix), device, path
++    )
++
++
++def apply_online_qkv_hif4_runtime(
++    prefix: str,
++    x: torch.Tensor,
++    path: str | os.PathLike[str] | None = None,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    resolved = _sidecar_path_from_config(path)
++    if resolved is None:
++        raise RuntimeError("Online HiF4 QKV requires hif4_runtime_spec_path")
++    spec = load_hif4_runtime_spec(resolved)
++    if algorithm_variant(spec) != "online":
++        raise ValueError(f"expected Online HiF4 sidecar, got {algorithm_variant(spec)!r}")
++    layer_idx = layer_index_from_prefix(prefix)
++    set_current_layer(x.device, layer_idx)
++    from vllm.model_executor.layers.quantization.hif4_transform_triton import (
++        hif4_online_dense_qdq_triton,
++    )
++
++    kwargs = {
++        "use_r64": bool(spec.get("use_r64", False)),
++        "rot_order": str(spec.get("rot_order", "diag_then_rot")),
++    }
++    return tuple(
++        hif4_online_dense_qdq_triton(
++            x,
++            _online_scale(
++                spec,
++                resolved,
++                layer_idx,
++                name,
++                x.device,
++                expected_cols=int(x.shape[-1]),
++            ),
++            **kwargs,
++        )
++        for name in ("d_q", "d_k", "d_v")
++    )  # type: ignore[return-value]
++
++
++def apply_dense_hif4_runtime(
++    prefix: str,
++    x: torch.Tensor,
++    path: str | os.PathLike[str] | None = None,
++) -> torch.Tensor:
++    spec = current_hif4_runtime_spec(path)
++    if spec is None:
++        return x
++    if prefix == "lm_head" or prefix.endswith(".lm_head"):
++        return x
++    if prefix.endswith(".mlp.gate") or prefix.endswith(".shared_expert_gate"):
++        # Router/gating linears stay BF16 by experiment contract.
++        return x
++    dispatch_variant = spec.get("variant")
++    variant = algorithm_variant(spec)
++    use_r64 = bool(spec.get("use_r64", False)) or dispatch_variant in {"r64", "fusable_r64"}
++    if variant in {"direct", "fusable", "r64", "fusable_r64"}:
++        trace_hif4_runtime_event("dense_apply", prefix=prefix, variant=variant)
++        if not use_r64:
++            return hif4_fake.hif4_fake_quantize_hifx4(x)
++        from vllm.model_executor.layers.quantization.hif4_transform_triton import (
++            hif4_r64_quantize_hifx4_triton,
++        )
++
++        head_dim = int(spec.get("head_dim", 128)) if prefix.endswith(".o_proj") else None
++        return hif4_r64_quantize_hifx4_triton(x, head_dim=head_dim)
++    if variant == "online":
++        if prefix.endswith(".qkv_proj"):
++            raise RuntimeError("Online QKV must use the branch-specific Q/K/V runtime")
++        layer_idx = layer_index_from_prefix(prefix)
++        name = "d_o" if prefix.endswith(".o_proj") else None
++        if name is None:
++            raise ValueError(f"unsupported Online dense HiF4 prefix={prefix!r}")
++        resolved = _sidecar_path_from_config(path)
++        assert resolved is not None
++        from vllm.model_executor.layers.quantization.hif4_transform_triton import (
++            hif4_online_dense_qdq_triton,
++        )
++
++        return hif4_online_dense_qdq_triton(
++            x,
++            _online_scale(
++                spec,
++                resolved,
++                layer_idx,
++                name,
++                x.device,
++                expected_cols=int(x.shape[-1]),
++            ),
++            use_r64=bool(spec.get("use_r64", False)),
++            rot_order=str(spec.get("rot_order", "diag_then_rot")),
++            head_dim=int(spec.get("head_dim", 128)),
++        )
++    raise ValueError(f"unsupported hif4 runtime variant={variant!r} for {prefix}")
+--- /dev/null
++++ b/vllm/model_executor/layers/quantization/hif4_transform_triton.py
+@@ -0,0 +1,483 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Triton transforms for HiF4 R64 and Online-DIAG inference."""
++
++from __future__ import annotations
++
++import torch
++
++from vllm.model_executor.layers.quantization.hif4_triton import (
++    _HIF4_GROUP_SIZE,
++    _hif4_fake_quant_block_tl,
++)
++from vllm.triton_utils import tl, triton
++
++
++def _work_tensor(x: torch.Tensor, name: str) -> torch.Tensor:
++    if not x.is_cuda:
++        raise ValueError(f"{name} requires CUDA")
++    if x.ndim == 0:
++        raise ValueError(f"{name} requires at least one dimension")
++    if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
++        raise ValueError(f"unsupported {name} dtype: {x.dtype}")
++    return x if x.is_contiguous() else x.contiguous()
++
++
++def _check_r64_width(cols: int, head_dim: int | None = None) -> None:
++    if cols % _HIF4_GROUP_SIZE:
++        raise ValueError(f"R64 requires width divisible by 64, got {cols}")
++    if head_dim is not None:
++        if head_dim <= 0 or head_dim % 64 or cols % head_dim:
++            raise ValueError(
++                f"invalid per-head R64 layout: width={cols}, head_dim={head_dim}"
++            )
++
++
++def _result_tensor(
++    work: torch.Tensor,
++    out: torch.Tensor | None,
++    shape: tuple[int, ...],
++) -> torch.Tensor:
++    if out is None:
++        return torch.empty(shape, device=work.device, dtype=work.dtype)
++    if tuple(out.shape) != shape:
++        raise ValueError(f"output shape mismatch: {tuple(out.shape)} != {shape}")
++    if out.device != work.device or out.dtype != work.dtype or not out.is_contiguous():
++        raise ValueError("output must be contiguous and match input device/dtype")
++    return out
++
++
++@triton.jit
++def _h4(a, b, c, d, digit):
++    y0 = a + b + c - d
++    y1 = a + b - c + d
++    y2 = a - b + c + d
++    y3 = -a + b + c + d
++    return tl.where(
++        digit == 0,
++        y0,
++        tl.where(digit == 1, y1, tl.where(digit == 2, y2, y3)),
++    ) * 0.5
++
++
++@triton.jit
++def _r64_stage(
++    x_ptr,
++    out_ptr,
++    cols: tl.constexpr,
++    groups: tl.constexpr,
++    STRIDE: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    row = pid // groups
++    group = pid - row * groups
++    lane = tl.arange(0, 64)
++    digit = (lane // STRIDE) % 4
++    base = (lane // (4 * STRIDE)) * (4 * STRIDE) + lane % STRIDE
++    g0 = group * 64
++    r0 = row * cols
++    p0 = g0 + base
++    a = tl.load(x_ptr + r0 + p0).to(tl.float32)
++    b = tl.load(x_ptr + r0 + p0 + STRIDE).to(tl.float32)
++    c = tl.load(x_ptr + r0 + p0 + 2 * STRIDE).to(tl.float32)
++    d = tl.load(x_ptr + r0 + p0 + 3 * STRIDE).to(tl.float32)
++    tl.store(out_ptr + r0 + g0 + lane, _h4(a, b, c, d, digit))
++
++
++@triton.jit
++def _r64_final_qdq(x_ptr, out_ptr, cols: tl.constexpr, groups: tl.constexpr):
++    pid = tl.program_id(0)
++    row = pid // groups
++    group = pid - row * groups
++    lane = tl.arange(0, 64)
++    digit = (lane // 16) % 4
++    base = lane % 16
++    g0 = group * 64
++    r0 = row * cols
++    p0 = g0 + base
++    a = tl.load(x_ptr + r0 + p0).to(tl.float32)
++    b = tl.load(x_ptr + r0 + p0 + 16).to(tl.float32)
++    c = tl.load(x_ptr + r0 + p0 + 32).to(tl.float32)
++    d = tl.load(x_ptr + r0 + p0 + 48).to(tl.float32)
++    y = _h4(a, b, c, d, digit)
++    valid = lane < 64
++    y = _hif4_fake_quant_block_tl(y, valid, 64)
++    tl.store(out_ptr + r0 + g0 + lane, y)
++
++
++@triton.jit
++def _dense_diag_qdq(
++    x_ptr,
++    d_ptr,
++    out_ptr,
++    cols: tl.constexpr,
++    groups: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    row = pid // groups
++    group = pid - row * groups
++    lane = tl.arange(0, 64)
++    col = group * 64 + lane
++    y = tl.load(x_ptr + row * cols + col).to(tl.float32)
++    y *= tl.load(d_ptr + col).to(tl.float32)
++    valid = lane < 64
++    y = _hif4_fake_quant_block_tl(y, valid, 64)
++    tl.store(out_ptr + row * cols + col, y)
++
++
++@triton.jit
++def _dense_diag_r64_stage0(
++    x_ptr,
++    d_ptr,
++    out_ptr,
++    cols: tl.constexpr,
++    groups: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    row = pid // groups
++    group = pid - row * groups
++    lane = tl.arange(0, 64)
++    digit = lane % 4
++    base = (lane // 4) * 4
++    g0 = group * 64
++    r0 = row * cols
++    p0 = g0 + base
++    a = tl.load(x_ptr + r0 + p0).to(tl.float32) * tl.load(d_ptr + p0).to(tl.float32)
++    b = tl.load(x_ptr + r0 + p0 + 1).to(tl.float32) * tl.load(d_ptr + p0 + 1).to(tl.float32)
++    c = tl.load(x_ptr + r0 + p0 + 2).to(tl.float32) * tl.load(d_ptr + p0 + 2).to(tl.float32)
++    d = tl.load(x_ptr + r0 + p0 + 3).to(tl.float32) * tl.load(d_ptr + p0 + 3).to(tl.float32)
++    tl.store(out_ptr + r0 + g0 + lane, _h4(a, b, c, d, digit))
++
++
++@triton.jit
++def _r64_final_dense_diag_qdq(
++    x_ptr,
++    d_ptr,
++    out_ptr,
++    cols: tl.constexpr,
++    groups: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    row = pid // groups
++    group = pid - row * groups
++    lane = tl.arange(0, 64)
++    digit = (lane // 16) % 4
++    base = lane % 16
++    g0 = group * 64
++    r0 = row * cols
++    p0 = g0 + base
++    a = tl.load(x_ptr + r0 + p0).to(tl.float32)
++    b = tl.load(x_ptr + r0 + p0 + 16).to(tl.float32)
++    c = tl.load(x_ptr + r0 + p0 + 32).to(tl.float32)
++    d = tl.load(x_ptr + r0 + p0 + 48).to(tl.float32)
++    y = _h4(a, b, c, d, digit)
++    col = g0 + lane
++    y *= tl.load(d_ptr + col).to(tl.float32)
++    valid = lane < 64
++    y = _hif4_fake_quant_block_tl(y, valid, 64)
++    tl.store(out_ptr + r0 + col, y)
++
++
++def hif4_r64_quantize_hifx4_triton(
++    x: torch.Tensor,
++    *,
++    out: torch.Tensor | None = None,
++    head_dim: int | None = None,
++) -> torch.Tensor:
++    work = _work_tensor(x, "HiF4 R64 QDQ")
++    cols = int(work.shape[-1])
++    _check_r64_width(cols, head_dim)
++    result = _result_tensor(work, out, tuple(work.shape))
++    if work.numel() == 0:
++        return result
++    rows = work.numel() // cols
++    groups = cols // 64
++    tmp1 = torch.empty_like(work, dtype=torch.float32)
++    tmp2 = torch.empty_like(work, dtype=torch.float32)
++    grid = (rows * groups,)
++    _r64_stage[grid](work, tmp1, cols=cols, groups=groups, STRIDE=1, num_warps=4)
++    _r64_stage[grid](tmp1, tmp2, cols=cols, groups=groups, STRIDE=4, num_warps=4)
++    _r64_final_qdq[grid](tmp2, result, cols=cols, groups=groups, num_warps=4)
++    return result
++
++
++def hif4_online_dense_qdq_triton(
++    x: torch.Tensor,
++    d: torch.Tensor,
++    *,
++    use_r64: bool,
++    rot_order: str,
++    head_dim: int | None = None,
++    out: torch.Tensor | None = None,
++) -> torch.Tensor:
++    work = _work_tensor(x, "HiF4 Online dense QDQ")
++    cols = int(work.shape[-1])
++    if cols % 64:
++        raise ValueError(f"Online HiF4 requires width divisible by 64, got {cols}")
++    if d.device != work.device or d.dtype != torch.float32 or tuple(d.shape) != (cols,):
++        raise ValueError(
++            f"Online D must be fp32 [{cols}] on {work.device}, "
++            f"got shape={tuple(d.shape)} dtype={d.dtype} device={d.device}"
++        )
++    if rot_order not in {"diag_then_rot", "rot_then_diag"}:
++        raise ValueError(f"invalid rot_order={rot_order!r}")
++    if use_r64:
++        _check_r64_width(cols, head_dim)
++    result = _result_tensor(work, out, tuple(work.shape))
++    if work.numel() == 0:
++        return result
++    rows = work.numel() // cols
++    groups = cols // 64
++    grid = (rows * groups,)
++    if not use_r64:
++        _dense_diag_qdq[grid](work, d, result, cols=cols, groups=groups, num_warps=4)
++        return result
++    tmp1 = torch.empty_like(work, dtype=torch.float32)
++    tmp2 = torch.empty_like(work, dtype=torch.float32)
++    if rot_order == "diag_then_rot":
++        _dense_diag_r64_stage0[grid](
++            work, d, tmp1, cols=cols, groups=groups, num_warps=4
++        )
++        _r64_stage[grid](
++            tmp1, tmp2, cols=cols, groups=groups, STRIDE=4, num_warps=4
++        )
++        _r64_final_qdq[grid](
++            tmp2, result, cols=cols, groups=groups, num_warps=4
++        )
++    else:
++        _r64_stage[grid](
++            work, tmp1, cols=cols, groups=groups, STRIDE=1, num_warps=4
++        )
++        _r64_stage[grid](
++            tmp1, tmp2, cols=cols, groups=groups, STRIDE=4, num_warps=4
++        )
++        _r64_final_dense_diag_qdq[grid](
++            tmp2, d, result, cols=cols, groups=groups, num_warps=4
++        )
++    return result
++
++
++@triton.jit
++def _routed_diag_qdq(
++    x_ptr,
++    route_ids_ptr,
++    expert_d_ptr,
++    out_ptr,
++    cols: tl.constexpr,
++    groups: tl.constexpr,
++    source_top_k: tl.constexpr,
++    expert_stride: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    route_row = pid // groups
++    group = pid - route_row * groups
++    source_row = route_row // source_top_k
++    expert = tl.load(route_ids_ptr + route_row).to(tl.int64)
++    lane = tl.arange(0, 64)
++    col = group * 64 + lane
++    y = tl.load(x_ptr + source_row * cols + col).to(tl.float32)
++    y *= tl.load(expert_d_ptr + expert * expert_stride + col).to(tl.float32)
++    valid = lane < 64
++    y = _hif4_fake_quant_block_tl(y, valid, 64)
++    tl.store(out_ptr + route_row * cols + col, y)
++
++
++@triton.jit
++def _routed_r64_stage0(
++    x_ptr,
++    route_ids_ptr,
++    expert_d_ptr,
++    out_ptr,
++    cols: tl.constexpr,
++    groups: tl.constexpr,
++    source_top_k: tl.constexpr,
++    expert_stride: tl.constexpr,
++    APPLY_DIAG: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    route_row = pid // groups
++    group = pid - route_row * groups
++    source_row = route_row // source_top_k
++    expert = tl.load(route_ids_ptr + route_row).to(tl.int64)
++    lane = tl.arange(0, 64)
++    digit = lane % 4
++    base = (lane // 4) * 4
++    g0 = group * 64
++    p0 = g0 + base
++    src = source_row * cols
++    a = tl.load(x_ptr + src + p0).to(tl.float32)
++    b = tl.load(x_ptr + src + p0 + 1).to(tl.float32)
++    c = tl.load(x_ptr + src + p0 + 2).to(tl.float32)
++    d = tl.load(x_ptr + src + p0 + 3).to(tl.float32)
++    if APPLY_DIAG:
++        ds = expert * expert_stride
++        a *= tl.load(expert_d_ptr + ds + p0).to(tl.float32)
++        b *= tl.load(expert_d_ptr + ds + p0 + 1).to(tl.float32)
++        c *= tl.load(expert_d_ptr + ds + p0 + 2).to(tl.float32)
++        d *= tl.load(expert_d_ptr + ds + p0 + 3).to(tl.float32)
++    tl.store(out_ptr + route_row * cols + g0 + lane, _h4(a, b, c, d, digit))
++
++
++@triton.jit
++def _r64_final_routed_diag_qdq(
++    x_ptr,
++    route_ids_ptr,
++    expert_d_ptr,
++    out_ptr,
++    cols: tl.constexpr,
++    groups: tl.constexpr,
++    expert_stride: tl.constexpr,
++    APPLY_DIAG: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    route_row = pid // groups
++    group = pid - route_row * groups
++    expert = tl.load(route_ids_ptr + route_row).to(tl.int64)
++    lane = tl.arange(0, 64)
++    digit = (lane // 16) % 4
++    base = lane % 16
++    g0 = group * 64
++    r0 = route_row * cols
++    p0 = g0 + base
++    a = tl.load(x_ptr + r0 + p0).to(tl.float32)
++    b = tl.load(x_ptr + r0 + p0 + 16).to(tl.float32)
++    c = tl.load(x_ptr + r0 + p0 + 32).to(tl.float32)
++    d = tl.load(x_ptr + r0 + p0 + 48).to(tl.float32)
++    y = _h4(a, b, c, d, digit)
++    col = g0 + lane
++    if APPLY_DIAG:
++        y *= tl.load(expert_d_ptr + expert * expert_stride + col).to(tl.float32)
++    valid = lane < 64
++    y = _hif4_fake_quant_block_tl(y, valid, 64)
++    tl.store(out_ptr + r0 + col, y)
++
++
++def hif4_online_routed_qdq_triton(
++    x: torch.Tensor,
++    route_expert_ids: torch.Tensor,
++    expert_d: torch.Tensor,
++    *,
++    source_top_k: int,
++    use_r64: bool,
++    rot_order: str,
++    out: torch.Tensor | None = None,
++) -> torch.Tensor:
++    """Route-expand, apply expert-specific Online transform, then HiF4 QDQ."""
++    work = _work_tensor(x, "HiF4 Online routed QDQ")
++    if source_top_k <= 0:
++        raise ValueError("source_top_k must be positive")
++    route_ids = route_expert_ids.reshape(-1)
++    if not route_ids.is_cuda or route_ids.device != work.device:
++        raise ValueError("route_expert_ids must be on x.device")
++    route_ids = route_ids.contiguous()
++    cols = int(work.shape[-1])
++    if cols % 64:
++        raise ValueError(f"Online routed HiF4 requires K divisible by 64, got {cols}")
++    if (
++        expert_d.device != work.device
++        or expert_d.dtype != torch.float32
++        or expert_d.ndim != 2
++        or not expert_d.is_contiguous()
++        or int(expert_d.shape[1]) != cols
++    ):
++        raise ValueError("expert_d must be contiguous fp32 [num_experts,K] on x.device")
++    route_rows = int(route_ids.numel())
++    source_rows = work.numel() // cols
++    if source_rows * source_top_k != route_rows:
++        raise ValueError(
++            f"source/top-k mismatch: {source_rows}*{source_top_k} != {route_rows}"
++        )
++    if rot_order not in {"diag_then_rot", "rot_then_diag"}:
++        raise ValueError(f"invalid rot_order={rot_order!r}")
++    if use_r64:
++        _check_r64_width(cols)
++    result = _result_tensor(work, out, (route_rows, cols))
++    if route_rows == 0:
++        return result
++    groups = cols // 64
++    grid = (route_rows * groups,)
++    expert_stride = int(expert_d.stride(0))
++    if not use_r64:
++        _routed_diag_qdq[grid](
++            work,
++            route_ids,
++            expert_d,
++            result,
++            cols=cols,
++            groups=groups,
++            source_top_k=source_top_k,
++            expert_stride=expert_stride,
++            num_warps=4,
++        )
++        return result
++    tmp1 = torch.empty((route_rows, cols), device=work.device, dtype=torch.float32)
++    tmp2 = torch.empty_like(tmp1)
++    apply_first = rot_order == "diag_then_rot"
++    _routed_r64_stage0[grid](
++        work,
++        route_ids,
++        expert_d,
++        tmp1,
++        cols=cols,
++        groups=groups,
++        source_top_k=source_top_k,
++        expert_stride=expert_stride,
++        APPLY_DIAG=apply_first,
++        num_warps=4,
++    )
++    _r64_stage[grid](
++        tmp1,
++        tmp2,
++        cols=cols,
++        groups=groups,
++        STRIDE=4,
++        num_warps=4,
++    )
++    _r64_final_routed_diag_qdq[grid](
++        tmp2,
++        route_ids,
++        expert_d,
++        result,
++        cols=cols,
++        groups=groups,
++        expert_stride=expert_stride,
++        APPLY_DIAG=not apply_first,
++        num_warps=4,
++    )
++    return result
++
++
++@triton.jit
++def _silu_mul_kernel(gate_ptr, up_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
++    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    mask = offsets < n_elements
++    gate = tl.load(gate_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
++    up = tl.load(up_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
++    y = (gate / (1.0 + tl.exp(-gate))) * up
++    tl.store(out_ptr + offsets, y, mask=mask)
++
++
++def hif4_silu_mul_triton(
++    gate: torch.Tensor,
++    up: torch.Tensor,
++    *,
++    out: torch.Tensor | None = None,
++) -> torch.Tensor:
++    if gate.shape != up.shape or gate.device != up.device or gate.dtype != up.dtype:
++        raise ValueError("gate/up must have matching shape/device/dtype")
++    if not gate.is_cuda:
++        raise ValueError("HiF4 Online silu_mul requires CUDA")
++    gate_c = gate if gate.is_contiguous() else gate.contiguous()
++    up_c = up if up.is_contiguous() else up.contiguous()
++    result = _result_tensor(gate_c, out, tuple(gate_c.shape))
++    n = gate_c.numel()
++    if n:
++        block = 256
++        _silu_mul_kernel[(triton.cdiv(n, block),)](
++            gate_c,
++            up_c,
++            result,
++            n,
++            BLOCK=block,
++            num_warps=4,
++        )
++    return result
+--- /dev/null
++++ b/vllm/model_executor/layers/quantization/hif4_triton.py
+@@ -0,0 +1,173 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Triton implementation of HiF4 hifx4 quantize-dequantize.
++
++The numerical layout matches ``HiFloat4/hif4_gpu`` and the local
++``hif4_fake.hif4_fake_quantize_hifx4`` reference:
++
++* one level-0 scale per 64 contiguous values on the last dimension;
++* eight level-1 2x shared exponent multipliers per group;
++* sixteen level-2 2x shared exponent multipliers per group;
++* 2-bit fractional mantissa (grid step 0.25, saturated at 1.75).
++
++This kernel intentionally returns dequantized values in the input dtype. The
++materialized HiF4 checkpoints keep quantized weights in BF16, so this is the
++activation-side QDQ used by the emulation runtime.
++"""
++
++from __future__ import annotations
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++_HIF4_GROUP_SIZE = 64
++
++
++@triton.jit
++def _round_nearest_even_positive(x):
++    """Round non-negative fp32 values to nearest integer, ties to even."""
++    floored = tl.floor(x)
++    frac = x - floored
++    half = frac == 0.5
++    odd = (floored - 2.0 * tl.floor(floored * 0.5)) == 1.0
++    return tl.where((frac > 0.5) | (half & odd), floored + 1.0, floored)
++
++
++@triton.jit
++def _hif4_fake_quant_block_tl(
++    x,
++    valid_mask,
++    BLOCK_DIMS: tl.constexpr,
++):
++    """64-value HiF4 block math shared with the KV-cache Triton path."""
++    offsets = tl.arange(0, BLOCK_DIMS)
++    abs_x = tl.abs(tl.where(valid_mask, x, 0.0))
++    max_lv1 = tl.max(abs_x, axis=0)
++
++    max_lv2 = tl.zeros((BLOCK_DIMS,), tl.float32)
++    for group_start in tl.static_range(0, BLOCK_DIMS, 8):
++        group_mask = (offsets >= group_start) & (offsets < group_start + 8)
++        group_max = tl.max(
++            tl.where(group_mask & valid_mask, abs_x, 0.0), axis=0
++        )
++        max_lv2 = tl.where(group_mask, group_max, max_lv2)
++
++    max_lv3 = tl.zeros((BLOCK_DIMS,), tl.float32)
++    for group_start in tl.static_range(0, BLOCK_DIMS, 4):
++        group_mask = (offsets >= group_start) & (offsets < group_start + 4)
++        group_max = tl.max(
++            tl.where(group_mask & valid_mask, abs_x, 0.0), axis=0
++        )
++        max_lv3 = tl.where(group_mask, group_max, max_lv3)
++
++    div7 = tl.full((), 1.0 / 7.0, tl.float32).to(tl.bfloat16).to(tl.float32)
++    scale_factor = (max_lv1 * div7).to(tl.bfloat16).to(tl.float32)
++    scale_factor = tl.minimum(
++        tl.maximum(scale_factor, 3.552713678800501e-15), 49152.0
++    )
++    exp_sf = tl.floor(tl.log2(scale_factor))
++    mant_sf = scale_factor / tl.exp2(exp_sf) * 128.0
++    scale_factor = (
++        _round_nearest_even_positive(mant_sf) / 128.0 * tl.exp2(exp_sf)
++    )
++    exp_sf = tl.floor(tl.log2(scale_factor))
++    scale_factor = (
++        _round_nearest_even_positive(scale_factor * tl.exp2(2.0 - exp_sf))
++        * tl.exp2(exp_sf - 2.0)
++    )
++    rec_sf = (1.0 / scale_factor).to(tl.bfloat16).to(tl.float32)
++
++    scale_lv2 = tl.exp2(
++        tl.floor(
++            tl.minimum(tl.maximum(max_lv2 * rec_sf, 0.0), 4.0) / 4.0
++        )
++    )
++    scale_lv3 = tl.exp2(
++        tl.floor(
++            tl.minimum(
++                tl.maximum(max_lv3 * rec_sf / scale_lv2, 0.0), 2.0
++            )
++            / 2.0
++        )
++    )
++    mant = abs_x / scale_lv2 / scale_lv3 * rec_sf
++    mant = tl.floor(mant * 4.0 + 0.5) / 4.0
++    mant = tl.minimum(mant, 1.75)
++    sign = tl.where(x > 0.0, 1.0, tl.where(x < 0.0, -1.0, 0.0))
++    return sign * mant * scale_lv2 * scale_lv3 * scale_factor
++
++
++@triton.jit
++def _hif4_hifx4_qdq_kernel(
++    x_ptr,
++    out_ptr,
++    cols: tl.constexpr,
++    groups_per_row: tl.constexpr,
++    BLOCK_DIMS: tl.constexpr,
++):
++    """Quantize one last-dimension 64-value group per Triton program."""
++    pid = tl.program_id(axis=0)
++    row = pid // groups_per_row
++    group = pid - row * groups_per_row
++    offsets = tl.arange(0, BLOCK_DIMS)
++    col = group * BLOCK_DIMS + offsets
++    valid = col < cols
++    x = tl.load(x_ptr + row * cols + col, mask=valid, other=0.0).to(
++        tl.float32
++    )
++    out = _hif4_fake_quant_block_tl(x, valid, BLOCK_DIMS)
++    tl.store(out_ptr + row * cols + col, out, mask=valid)
++
++
++def hif4_quantize_hifx4_triton(
++    x: torch.Tensor,
++    *,
++    out: torch.Tensor | None = None,
++) -> torch.Tensor:
++    """Apply HiF4 hifx4 QDQ along the last dimension on CUDA.
++
++    ``out`` may alias ``x``. Each Triton program owns one 64-value group, so an
++    in-place call is safe and is used for the post-SwiGLU MoE workspace.
++    """
++    if not x.is_cuda:
++        raise ValueError("HiF4 Triton QDQ requires a CUDA tensor")
++    if x.ndim == 0:
++        raise ValueError("HiF4 QDQ requires at least one dimension")
++    if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
++        raise ValueError(f"unsupported HiF4 QDQ dtype: {x.dtype}")
++
++    work = x if x.is_contiguous() else x.contiguous()
++    cols = int(work.shape[-1])
++    if cols == 0 or work.numel() == 0:
++        if out is None:
++            return work.clone()
++        out.copy_(work)
++        return out
++
++    rows = work.numel() // cols
++    groups_per_row = (cols + _HIF4_GROUP_SIZE - 1) // _HIF4_GROUP_SIZE
++
++    if out is None:
++        result = torch.empty_like(work)
++    else:
++        if out.shape != work.shape:
++            raise ValueError(f"HiF4 QDQ out shape mismatch: {out.shape} != {work.shape}")
++        if out.dtype != work.dtype or out.device != work.device:
++            raise ValueError("HiF4 QDQ out must match input dtype and device")
++        if not out.is_contiguous():
++            raise ValueError("HiF4 QDQ out must be contiguous")
++        if work.data_ptr() != x.data_ptr() and out.data_ptr() == x.data_ptr():
++            raise ValueError("cannot write in-place when input required a contiguous copy")
++        result = out
++
++    grid = (rows * groups_per_row,)
++    _hif4_hifx4_qdq_kernel[grid](
++        work,
++        result,
++        cols=cols,
++        groups_per_row=groups_per_row,
++        BLOCK_DIMS=_HIF4_GROUP_SIZE,
++        num_warps=4,
++    )
++    return result
+--- a/vllm/model_executor/layers/quantization/modelopt.py
++++ b/vllm/model_executor/layers/quantization/modelopt.py
+@@ -10,6 +10,7 @@
+ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+ from vllm.logger import init_logger
+ from vllm.model_executor.kernels.linear import init_fp8_linear_kernel
++from vllm.model_executor.kernels.linear.nvfp4.select import init_nvfp4_linear_kernel
+ from vllm.model_executor.layers.attention import Attention, MLAAttention
+ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+ from vllm.model_executor.layers.fused_moe.config import (
+@@ -72,11 +73,6 @@
+     mxfp8_e4m3_quantize,
+     swizzle_mxfp8_scale,
+ )
+-from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
+-    apply_nvfp4_linear,
+-    convert_to_nvfp4_linear_kernel_format,
+-    select_nvfp4_linear_backend,
+-)
+ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+     GroupShape,
+     is_layer_skipped,
+@@ -1074,7 +1070,7 @@
+     def __init__(self, quant_config: ModelOptNvFp4Config) -> None:
+         self.quant_config = quant_config
+         self.marlin_input_dtype = None
+-        self.backend = select_nvfp4_linear_backend()
++        self.kernel = init_nvfp4_linear_kernel()
+ 
+     def create_weights(
+         self,
+@@ -1151,6 +1147,18 @@
+         layer.register_parameter("weight_scale", weight_scale)
+ 
+     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        if (
++            torch.unique(layer.input_scale).numel() != 1
++            or torch.unique(layer.weight_scale_2).numel() != 1
++        ):
++            logger.warning_once(
++                "In NVFP4 linear, the global scale for input or weight are different"
++                " for parallel layers (e.g. q_proj, k_proj, v_proj). This "
++                " will likely results in reduce accuracy. Please verify the model"
++                " accuracy. Consider using a checkpoint with a shared global NVFP4"
++                " scale for parallel layers."
++            )
++
+         # Rename ModelOpt checkpoint names to standardized names
+         input_global_scale = layer.input_scale.max().to(torch.float32)
+         layer.input_global_scale = Parameter(input_global_scale, requires_grad=False)
+@@ -1168,7 +1176,7 @@
+         )
+ 
+         # Convert layer to NVFP4 linear kernel format
+-        convert_to_nvfp4_linear_kernel_format(self.backend, layer)
++        self.kernel.process_weights_after_loading(layer)
+ 
+     def apply(
+         self,
+@@ -1176,12 +1184,7 @@
+         x: torch.Tensor,
+         bias: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+-        return apply_nvfp4_linear(
+-            backend=self.backend,
+-            layer=layer,
+-            x=x,
+-            bias=bias,
+-        )
++        return self.kernel.apply_weights(layer=layer, x=x, bias=bias)
+ 
+ 
+ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
+--- a/vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
++++ b/vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
+@@ -1,8 +1,12 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++from types import SimpleNamespace
++
+ import torch
+ 
++from vllm.platforms import current_platform
+ from vllm.scalar_type import scalar_types
++from vllm.triton_utils import tl, triton
+ 
+ __all__ = [
+     "break_fp4_bytes",
+@@ -11,10 +15,303 @@
+ ]
+ 
+ FLOAT4_E2M1_MAX = scalar_types.float4_e2m1f.max()
+-
+-kE2M1ToFloat = torch.tensor(
+-    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32
++FLOAT4_E2M1_MAX_RECIPROCAL = 1 / FLOAT4_E2M1_MAX
++
++kE2M1ToFloat_handle = SimpleNamespace(
++    val=torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32)
+ )
++
++# Compat alias for pre-v0.27 call sites that imported the bare tensor name.
++kE2M1ToFloat = kE2M1ToFloat_handle.val
++
++
++def _nvfp4_triton_fp8e4nv_supported() -> bool:
++    """Triton ``tl.float8e4nv`` requires SM89+; A800 (SM80) must use the Python path.
++
++    Numerical rules are unchanged: this only selects the existing upstream
++    Python reference implementation already used when CUDA-alike is false.
++    """
++    if not current_platform.is_cuda_alike():
++        return False
++    return current_platform.has_device_capability(89)
++
++
++@triton.jit
++def _e2m1_inline(nibble):
++    """Decode an NVFP4 nibble (4 bits: 1 sign + 3 magnitude) to float32.
++
++    Uses direct IEEE 754 bit construction.
++    For magnitudes 2-7 the FP32 bit pattern is 0x3F000000 + (mag << 22),
++    which is a single shift + add + bitcast.  Magnitudes 0 (zero) and 1
++    (E2M1 subnormal = 0.5) are patched with two tl.where ops.
++    """
++    magnitude = nibble & 0x07
++    sign = (nibble >> 3) & 1
++
++    fp32_bits = 0x3F000000 + (magnitude.to(tl.int32) << 22)
++    val = fp32_bits.to(tl.float32, bitcast=True)
++
++    val = tl.where(magnitude == 0, 0.0, val)
++    val = tl.where(magnitude == 1, 0.5, val)
++
++    return tl.where(sign == 1, -val, val)
++
++
++@triton.jit
++def _dequantize_nvfp4_kernel(
++    fp4_ptr,
++    scale_ptr,
++    global_scale_ptr,
++    output_ptr,
++    rows_per_batch: tl.constexpr,
++    num_blocks: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++    has_batch_global_scale: tl.constexpr,
++    TILE_BLOCKS: tl.constexpr,
++):
++    """Triton kernel for NVFP4 dequantization (swizzle=False).
++
++    Optimized with 2D tile processing + interleave for coalesced stores.
++    """
++    BLOCK_PACKED: tl.constexpr = BLOCK_SIZE // 2
++
++    row_idx = tl.program_id(0).to(tl.int64)
++    tile_idx = tl.program_id(1)
++
++    if has_batch_global_scale:
++        batch_idx = row_idx // rows_per_batch
++        global_scale = tl.load(global_scale_ptr + batch_idx).to(tl.float32)
++    else:
++        global_scale = tl.load(global_scale_ptr).to(tl.float32)
++
++    fp4_row_offset = row_idx * num_blocks * BLOCK_PACKED
++    scale_row_offset = row_idx * num_blocks
++    output_row_offset = row_idx * num_blocks * BLOCK_SIZE
++
++    start_block = tile_idx * TILE_BLOCKS
++
++    # Load scales for this tile: [TILE_BLOCKS]
++    block_offsets = tl.arange(0, TILE_BLOCKS)
++    block_mask = (start_block + block_offsets) < num_blocks
++
++    raw_scales = tl.load(
++        scale_ptr + scale_row_offset + start_block + block_offsets,
++        mask=block_mask,
++        other=0,
++    )
++    scale_f32 = tl.cast(raw_scales, tl.float8e4nv, bitcast=True).to(tl.float32)
++    scale_values = (scale_f32 * global_scale)[:, None]
++
++    # Load [TILE_BLOCKS, BLOCK_PACKED] packed bytes
++    packed_offsets = tl.arange(0, BLOCK_PACKED)[None, :]
++    byte_indices = (
++        fp4_row_offset
++        + (start_block + block_offsets[:, None]) * BLOCK_PACKED
++        + packed_offsets
++    )
++    elem_mask = block_mask[:, None]
++    raw_bytes = tl.load(fp4_ptr + byte_indices, mask=elem_mask, other=0)
++
++    low_nibble = raw_bytes & 0x0F
++    high_nibble = (raw_bytes >> 4) & 0x0F
++
++    low_result = _e2m1_inline(low_nibble) * scale_values
++    high_result = _e2m1_inline(high_nibble) * scale_values
++
++    # Interleave for coalesced contiguous store
++    result = tl.interleave(low_result, high_result)
++
++    elem_offsets = tl.arange(0, BLOCK_SIZE)[None, :]
++    out_indices = (
++        output_row_offset
++        + (start_block + block_offsets[:, None]) * BLOCK_SIZE
++        + elem_offsets
++    )
++    tl.store(output_ptr + out_indices, result, mask=block_mask[:, None])
++
++
++@triton.jit
++def _round_to_fp4(x):
++    """Round float values to the nearest E2M1 representable value.
++
++    Matches the thresholds in the Python ``cast_to_fp4`` exactly.
++    """
++    sign = tl.where(x < 0.0, -1.0, 1.0)
++    abs_x = tl.abs(x)
++    result = tl.where(abs_x > 5.0, 6.0, 0.0)
++    result = tl.where((abs_x >= 3.5) & (abs_x <= 5.0), 4.0, result)
++    result = tl.where((abs_x > 2.5) & (abs_x < 3.5), 3.0, result)
++    result = tl.where((abs_x >= 1.75) & (abs_x <= 2.5), 2.0, result)
++    result = tl.where((abs_x > 1.25) & (abs_x < 1.75), 1.5, result)
++    result = tl.where((abs_x >= 0.75) & (abs_x <= 1.25), 1.0, result)
++    result = tl.where((abs_x > 0.25) & (abs_x < 0.75), 0.5, result)
++    return result * sign
++
++
++@triton.jit
++def _nvfp4_quant_dequant_kernel(
++    input_ptr,
++    output_ptr,
++    global_scale_ptr,
++    k: tl.constexpr,
++    num_blocks: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++    FP4_MAX_RECIPROCAL: tl.constexpr,
++    TILE_BLOCKS: tl.constexpr,
++):
++    """Fused NVFP4 quantize-dequantize kernel.
++
++    Uses a 2D grid (rows x tiles) to parallelize across both rows
++    and quantization groups within a row. Each program handles
++    TILE_BLOCKS groups at once using vectorized 2D operations.
++    """
++    row_idx = tl.program_id(0)
++    tile_idx = tl.program_id(1)
++    global_scale = tl.load(global_scale_ptr).to(tl.float32)
++    row_offset = row_idx * k
++
++    start_block = tile_idx * TILE_BLOCKS
++    block_offsets = tl.arange(0, TILE_BLOCKS)
++    block_mask = (start_block + block_offsets) < num_blocks
++
++    # Load [TILE_BLOCKS, BLOCK_SIZE] elements
++    indices = (
++        row_offset
++        + (start_block + block_offsets[:, None]) * BLOCK_SIZE
++        + tl.arange(0, BLOCK_SIZE)[None, :]
++    )
++    mask_2d = block_mask[:, None]
++    x = tl.load(input_ptr + indices, mask=mask_2d, other=0.0).to(tl.float32)
++
++    # Per-group scale: [TILE_BLOCKS]
++    vec_max = tl.max(tl.abs(x), axis=1)
++    scale = global_scale * (vec_max * FP4_MAX_RECIPROCAL)
++    scale = tl.clamp(scale, -448.0, 448.0)
++    scale = scale.to(tl.float8e4nv).to(tl.float32)
++
++    # Safe reciprocal, broadcast to [TILE_BLOCKS, 1]
++    output_scale = tl.where(scale == 0.0, 0.0, global_scale / scale)[:, None]
++
++    # Quantize: scale, clamp, round to FP4
++    scaled_x = tl.clamp(x * output_scale, -6.0, 6.0)
++    fp4_val = _round_to_fp4(scaled_x)
++
++    # Dequantize: fp4_val * (scale / global_scale)
++    dequant_scale = (scale / global_scale)[:, None]
++    result = fp4_val * dequant_scale
++
++    tl.store(output_ptr + indices, result, mask=mask_2d)
++
++
++def _triton_nvfp4_quant_dequant(
++    x: torch.Tensor,
++    global_scale: torch.Tensor,
++    block_size: int,
++) -> torch.Tensor:
++    """Triton-accelerated NVFP4 quantize-dequantize."""
++    x_m, x_k = x.shape
++
++    if not torch.compiler.is_compiling():
++        assert x_k % block_size == 0, (
++            f"Weight shape K={x_k} is not divisible by block_size={block_size}"
++        )
++
++    output_dtype = x.dtype
++    num_blocks = x_k // block_size
++
++    output = torch.empty(x_m, x_k, dtype=output_dtype, device=x.device)
++
++    tile_blocks = min(64, triton.next_power_of_2(num_blocks))
++    num_tiles = (num_blocks + tile_blocks - 1) // tile_blocks
++    grid = (x_m, num_tiles)
++    _nvfp4_quant_dequant_kernel[grid](
++        x,
++        output,
++        global_scale,
++        x_k,
++        num_blocks,
++        block_size,
++        FLOAT4_E2M1_MAX_RECIPROCAL,
++        tile_blocks,
++    )
++
++    return output
++
++
++def _triton_dequantize_nvfp4(
++    tensor_fp4: torch.Tensor,
++    tensor_sf: torch.Tensor,
++    global_scale: torch.Tensor,
++    dtype: torch.dtype,
++    block_size: int = 16,
++) -> torch.Tensor:
++    """Dequantize NVFP4 using Triton (swizzle=False only).
++
++    Supports both 2D and 3D inputs:
++    - 2D: [m, packed_k] -> [m, k]
++    - 3D: [dim0, m, packed_k] -> [dim0, m, k]
++    """
++    assert tensor_fp4.dtype == torch.uint8
++
++    is_3d = tensor_fp4.ndim == 3
++    if is_3d:
++        dim0, m_per_batch, packed_k = tensor_fp4.shape
++        tensor_fp4_2d = tensor_fp4.reshape(-1, packed_k)
++        tensor_sf_2d = tensor_sf.reshape(-1, tensor_sf.shape[-1])
++        total_rows_flat = dim0 * m_per_batch
++    else:
++        m_per_batch, packed_k = tensor_fp4.shape
++        tensor_fp4_2d = tensor_fp4
++        tensor_sf_2d = tensor_sf
++        total_rows_flat = m_per_batch
++
++    k = packed_k * 2
++    num_blocks = k // block_size
++
++    output = torch.empty(total_rows_flat, k, dtype=dtype, device=tensor_fp4.device)
++
++    # View as uint8 so Triton can load raw bytes and bitcast to float8_e4m3fn
++    scale_raw = tensor_sf_2d.contiguous().view(torch.uint8)
++
++    # Shape-adaptive tile sizing: for large row counts (3D), process
++    # entire row in one tile. For small row counts (2D), use smaller
++    # tiles to increase parallelism across CUs.
++    np2 = triton.next_power_of_2(num_blocks)
++    if total_rows_flat >= 4096:
++        # Many rows: maximize work per CTA, one tile per row
++        tile_blocks = np2
++        nw = 1
++        ns = 2
++    elif total_rows_flat >= 2048:
++        # Medium-many rows: full row, 2 warps
++        tile_blocks = np2
++        nw = 2
++        ns = 2
++    else:
++        # Few rows: use moderate tiles for CU utilization
++        tile_blocks = min(64, np2)
++        nw = 4
++        ns = 2
++    num_tiles = (num_blocks + tile_blocks - 1) // tile_blocks
++    grid = (total_rows_flat, num_tiles)
++    _dequantize_nvfp4_kernel[grid](
++        tensor_fp4_2d,
++        scale_raw,
++        global_scale,
++        output,
++        m_per_batch,
++        num_blocks,
++        block_size,
++        is_3d,
++        tile_blocks,
++        num_warps=nw,
++        num_stages=ns,
++    )
++
++    if is_3d:
++        output = output.reshape(dim0, m_per_batch, k)
++
++    return output
+ 
+ 
+ def break_fp4_bytes(a, dtype):
+@@ -29,8 +326,9 @@
+     # Vectorized sign and magnitude extraction
+     signs = (combined & 0x08).to(torch.bool)  # Sign bits
+     abs_vals = (combined & 0x07).to(torch.long)
++
++    kE2M1 = kE2M1ToFloat_handle.val
+     # Device-aware lookup and sign application
+-    kE2M1 = kE2M1ToFloat.to(device=a.device)
+     values = kE2M1[abs_vals] * torch.where(signs, -1.0, 1.0)
+     # Reshape to final form
+     return values.reshape(m, n * 2).to(dtype=dtype)
+@@ -47,27 +345,66 @@
+ 
+ 
+ def dequantize_to_dtype(
+-    tensor_fp4, tensor_sf, global_scale, dtype, device, block_size=16
++    tensor_fp4: torch.Tensor,
++    tensor_sf: torch.Tensor,
++    global_scale: torch.Tensor,
++    dtype: torch.dtype,
++    block_size: int = 16,
++    swizzle: bool | None = True,
+ ):
+-    """Dequantize the fp4 tensor back to high precision."""
++    """Dequantize the fp4 tensor back to high precision.
++
++    Supports both 2D and 3D inputs:
++    - 2D: [m, packed_k] -> [m, k]
++    - 3D: [dim0, m, packed_k] -> [dim0, m, k]
++    """
+     # Two fp4 values are packed into one uint8.
+     assert tensor_fp4.dtype == torch.uint8
+-    m, packed_k = tensor_fp4.shape
++
++    if not swizzle and _nvfp4_triton_fp8e4nv_supported():
++        return _triton_dequantize_nvfp4(
++            tensor_fp4, tensor_sf, global_scale, dtype, block_size
++        )
++
++    # We handle 3D tensors reshaping them to 2D.
++    is_3d = tensor_fp4.ndim == 3
++
++    if is_3d:
++        dim0, m, packed_k = tensor_fp4.shape
++        tensor_fp4 = tensor_fp4.reshape(-1, packed_k)
++        tensor_sf = tensor_sf.reshape(-1, tensor_sf.shape[-1])
++        global_scale = global_scale[:, None, None]
++    else:
++        m, packed_k = tensor_fp4.shape
++
+     k = packed_k * 2
+     tensor_f32 = break_fp4_bytes(tensor_fp4, torch.float32)
+-    tensor_f32 = tensor_f32.reshape(m, k // block_size, block_size)
++    tensor_f32 = tensor_f32.reshape(-1, k // block_size, block_size)
+     tensor_sf = tensor_sf.view(torch.float8_e4m3fn)
+-    tensor_sf = convert_swizzled_to_linear(tensor_sf, m, k, block_size)
+-    tensor_sf_dtype = tensor_sf.to(torch.float32) / global_scale
++
++    if swizzle:
++        tensor_sf = convert_swizzled_to_linear(  # noqa: E501
++            tensor_sf, tensor_f32.size(0), k, block_size
++        )
++
++    if is_3d:
++        tensor_sf = tensor_sf.reshape(dim0, m, k // block_size)
++    tensor_sf_dtype = tensor_sf.to(torch.float32) * global_scale
++
++    if is_3d:
++        tensor_f32 = tensor_f32.reshape(dim0, m, -1, block_size)
+ 
+     # scale the tensor
+-    out = (tensor_f32 * tensor_sf_dtype.unsqueeze(-1)).reshape(m, k)
++    out = tensor_f32 * tensor_sf_dtype.unsqueeze(-1)
++    out = out.reshape(*out.shape[:-2], -1)
++
+     return out.to(dtype)
+ 
+ 
+ def get_reciprocal(x):
+     if isinstance(x, torch.Tensor):
+-        return torch.where(x == 0, torch.tensor(0.0, dtype=x.dtype), 1.0 / x)
++        # torch.where yields operation not permitted when stream is capturing.
++        return 1.0 / (x + (x == 0) * 1e8)
+     elif isinstance(x, (float, int)):
+         return 0.0 if x == 0 else 1.0 / x
+     else:
+@@ -94,7 +431,7 @@
+     m, n = x.shape
+     x = torch.reshape(x, (m, n // block_size, block_size))
+     vec_max = torch.max(torch.abs(x), dim=-1, keepdim=True)[0].to(torch.float32)
+-    scale = global_scale * (vec_max * get_reciprocal(FLOAT4_E2M1_MAX))
++    scale = global_scale * (vec_max * FLOAT4_E2M1_MAX_RECIPROCAL)
+     scale = torch.clamp(scale, max=448, min=-448)
+     scale = scale.to(torch.float8_e4m3fn).to(torch.float32)
+     output_scale = get_reciprocal(scale * get_reciprocal(global_scale))
+@@ -103,6 +440,31 @@
+     clipped_x = torch.clamp(scaled_x, -6.0, 6.0).reshape(m, n)
+     # both outputs are float32
+     return cast_to_fp4(clipped_x), scale.squeeze(-1)
++
++
++def ref_nvfp4_quant_dequant(
++    x: torch.Tensor, global_scale: torch.Tensor, block_size: int
++) -> torch.Tensor:
++    """
++    NVFP4 quantize-dequantize operation.
++
++    `global_scale` is expected to have a single element.
++    """
++    if _nvfp4_triton_fp8e4nv_supported():
++        return _triton_nvfp4_quant_dequant(x, global_scale, block_size)
++
++    x_m, x_k = x.shape
++    output_dtype = x.dtype
++
++    # quantize input to (FP4 and interleaved block scale)
++    x_fp4, x_blockscale = ref_nvfp4_quant(x, global_scale, block_size)
++
++    # dequantize input
++    x_fp4 = x_fp4.reshape(x_m, x_k // block_size, block_size)
++    x_blockscale = x_blockscale.unsqueeze(-1) / global_scale
++    x_dq = (x_fp4 * x_blockscale).reshape(x_m, x_k).to(output_dtype)
++
++    return x_dq
+ 
+ 
+ def run_nvfp4_emulations(
+@@ -111,19 +473,12 @@
+     weight: torch.Tensor,
+     weight_scale_swizzled: torch.Tensor,
+     weight_global_scale: torch.Tensor,
++    swizzle: bool | None = True,
+ ):
++    output_dtype = x.dtype
+     group_size = 16
+-    x_m, x_k = x.shape
+-    output_dtype = x.dtype
+-
+-    # quantize input to (FP4 and interleaved block scale)
+-    x_fp4, x_blockscale = ref_nvfp4_quant(x, input_global_scale, group_size)
+-
+-    # dequantize input
+-    x_fp4 = x_fp4.reshape(x_m, x_k // group_size, group_size)
+-    x_blockscale = x_blockscale.unsqueeze(-1) / input_global_scale
+-    x_dq = (x_fp4 * x_blockscale).reshape(x_m, x_k).to(output_dtype)
+-    del x_fp4, x_blockscale
++
++    x_dq = ref_nvfp4_quant_dequant(x, input_global_scale, block_size=group_size)
+ 
+     # dequantize weight
+     w_fp4 = weight.data.view(torch.uint8)
+@@ -132,11 +487,10 @@
+         weight_scale_swizzled.data,
+         weight_global_scale,
+         output_dtype,
+-        x.device,
+         group_size,
++        swizzle=swizzle,
+     )
+ 
+     # matmul
+     out = torch.matmul(x_dq, w_dq.t())
+-    del w_dq, x_dq
+     return out
+--- a/vllm/model_executor/layers/quantization/utils/nvfp4_utils.py
++++ b/vllm/model_executor/layers/quantization/utils/nvfp4_utils.py
+@@ -40,7 +40,21 @@
+     """
+     Select the best available NVFP4 GEMM backend based on environment
+     configuration and platform capabilities.
+-    """
++
++    Prefer ``KernelConfig.linear_backend="emulation"`` when set. Formal
++    ModelOpt/CT paths use ``init_nvfp4_linear_kernel``; this helper remains
++    for auto/native selection and legacy callers.
++    """
++    from vllm.config import get_current_vllm_config_or_none
++
++    vllm_config = get_current_vllm_config_or_none()
++    if (
++        vllm_config is not None
++        and vllm_config.kernel_config.linear_backend == "emulation"
++    ):
++        logger.info_once("Using %s for NVFP4 GEMM", NvFp4LinearBackend.EMULATION)
++        return NvFp4LinearBackend.EMULATION
++
+     backend: NvFp4LinearBackend | None = None
+ 
+     if envs.VLLM_USE_FBGEMM:
+@@ -202,12 +216,14 @@
+             bias=bias,
+         )
+     elif backend == NvFp4LinearBackend.EMULATION:
++        # Match EmulationNvFp4LinearKernel / v0.27.0: scales are not swizzled.
+         out = run_nvfp4_emulations(
+             x=x,
+             input_global_scale=input_global_scale_inv,
+             weight=weight,
+             weight_scale_swizzled=weight_scale,
+             weight_global_scale=weight_global_scale,
++            swizzle=False,
+         )
+         if bias is not None:
+             out = out + bias
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -743,6 +743,8 @@
+     "Qwen2ForRewardModel": Qwen2ForRewardModelConfig,
+     "Qwen3ForSequenceClassification": Qwen3ForSequenceClassificationConfig,
+     "Qwen3VLForSequenceClassification": Qwen3VLForSequenceClassificationConfig,
++    "Qwen3_5ForCausalLM": Qwen3_5ForConditionalGenerationConfig,
++    "Qwen3_5MoeForCausalLM": Qwen3_5ForConditionalGenerationConfig,
+     "Qwen3_5ForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
+     "Qwen3_5MoeForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
+     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
+--- a/vllm/model_executor/models/glm4_moe_lite.py
++++ b/vllm/model_executor/models/glm4_moe_lite.py
+@@ -349,7 +349,27 @@
+ 
+         params_dict = dict(self.named_parameters())
+         loaded_params: set[str] = set()
+-        for name, loaded_weight in weights:
++        def expand_fused_hf_experts(items):
++            """Feed HF fused expert tensors through the existing TP expert loader."""
++            for weight_name, tensor in items:
++                if weight_name.endswith(".mlp.experts.gate_up_proj"):
++                    if tensor.ndim != 3 or tensor.shape[0] != self.config.n_routed_experts or tensor.shape[1] % 2:
++                        raise ValueError(f"Invalid fused GLM gate/up tensor: {weight_name}, {tuple(tensor.shape)}")
++                    half = tensor.shape[1] // 2
++                    stem = weight_name.removesuffix(".gate_up_proj")
++                    for expert in range(tensor.shape[0]):
++                        yield f"{stem}.{expert}.gate_proj.weight", tensor[expert, :half]
++                        yield f"{stem}.{expert}.up_proj.weight", tensor[expert, half:]
++                elif weight_name.endswith(".mlp.experts.down_proj"):
++                    if tensor.ndim != 3 or tensor.shape[0] != self.config.n_routed_experts:
++                        raise ValueError(f"Invalid fused GLM down tensor: {weight_name}, {tuple(tensor.shape)}")
++                    stem = weight_name.removesuffix(".down_proj")
++                    for expert in range(tensor.shape[0]):
++                        yield f"{stem}.{expert}.down_proj.weight", tensor[expert]
++                else:
++                    yield weight_name, tensor
++
++        for name, loaded_weight in expand_fused_hf_experts(weights):
+             if "rotary_emb.inv_freq" in name:
+                 continue
+ 
+--- a/vllm/model_executor/models/qwen3_5.py
++++ b/vllm/model_executor/models/qwen3_5.py
+@@ -73,6 +73,7 @@
+     MultiModalEmbeddings,
+     SupportsEagle3,
+     SupportsLoRA,
++    SupportsMRoPE,
+     SupportsPP,
+     _require_is_multimodal,
+ )
+@@ -94,6 +95,7 @@
+ from .utils import (
+     AutoWeightsLoader,
+     PPMissingLayer,
++    WeightsMapper,
+     _merge_multimodal_embeddings,
+     extract_layer_index,
+     is_pp_missing_parameter,
+@@ -447,7 +449,9 @@
+     HasInnerState,
+     SupportsEagle3,
+     SupportsLoRA,
++    SupportsMRoPE,
+     SupportsPP,
++    IsHybrid,
+ ):
+     packed_modules_mapping = {
+         "qkv_proj": [
+@@ -460,6 +464,11 @@
+         "in_proj_qkvz": ["in_proj_qkv", "in_proj_z"],
+         "in_proj_ba": ["in_proj_b", "in_proj_a"],
+     }
++    hf_to_vllm_mapper = WeightsMapper(
++        orig_to_new_prefix={
++            "model.language_model.": "model.",
++        }
++    )
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+         config = vllm_config.model_config.hf_text_config
+@@ -518,6 +527,16 @@
+         num_layers = len(self.model.layers)
+         return (2, num_layers // 2, num_layers - 3)
+ 
++    def get_mrope_input_positions(
++        self,
++        input_tokens: list[int],
++        mm_features: list[object],
++    ) -> tuple[torch.Tensor, int]:
++        if mm_features:
++            raise ValueError("Qwen3.5 CausalLM only supports text-only M-RoPE.")
++        positions = torch.arange(len(input_tokens), dtype=torch.long)
++        return positions.unsqueeze(0).expand(3, -1), 0
++
+     def forward(
+         self,
+         input_ids: torch.Tensor,
+@@ -543,7 +562,44 @@
+             self,
+             skip_prefixes=["mtp."],
+         )
+-        return loader.load_weights(weights)
++        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
++
++    @classmethod
++    def get_mamba_state_dtype_from_config(
++        cls,
++        vllm_config: "VllmConfig",
++    ) -> tuple[torch.dtype, torch.dtype]:
++        return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
++            vllm_config.model_config.dtype,
++            vllm_config.cache_config.mamba_cache_dtype,
++            vllm_config.cache_config.mamba_ssm_cache_dtype,
++        )
++
++    @classmethod
++    def get_mamba_state_shape_from_config(
++        cls, vllm_config: "VllmConfig"
++    ) -> tuple[tuple[int, int], tuple[int, int]]:
++        parallel_config = vllm_config.parallel_config
++        hf_config = vllm_config.model_config.hf_text_config
++        tp_size = parallel_config.tensor_parallel_size
++        num_spec = (
++            vllm_config.speculative_config.num_speculative_tokens
++            if vllm_config.speculative_config
++            else 0
++        )
++        return MambaStateShapeCalculator.gated_delta_net_state_shape(
++            tp_size,
++            hf_config.linear_num_key_heads,
++            hf_config.linear_num_value_heads,
++            hf_config.linear_key_head_dim,
++            hf_config.linear_value_head_dim,
++            hf_config.linear_conv_kernel_dim,
++            num_spec,
++        )
++
++    @classmethod
++    def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
++        return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
+ 
+ 
+ class Qwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
+--- a/vllm/model_executor/models/registry.py
++++ b/vllm/model_executor/models/registry.py
+@@ -112,6 +112,8 @@
+     "Gemma3ForCausalLM": ("gemma3", "Gemma3ForCausalLM"),
+     "Gemma3nForCausalLM": ("gemma3n", "Gemma3nForCausalLM"),
+     "Gemma4ForCausalLM": ("gemma4", "Gemma4ForCausalLM"),
++    "Qwen3_5ForCausalLM": ("qwen3_5", "Qwen3_5ForCausalLM"),
++    "Qwen3_5MoeForCausalLM": ("qwen3_5", "Qwen3_5MoeForCausalLM"),
+     "Qwen3NextForCausalLM": ("qwen3_next", "Qwen3NextForCausalLM"),
+     "GlmForCausalLM": ("glm", "GlmForCausalLM"),
+     "Glm4ForCausalLM": ("glm4", "Glm4ForCausalLM"),
+--- a/vllm/transformers_utils/config.py
++++ b/vllm/transformers_utils/config.py
+@@ -114,7 +114,9 @@
+     qwen3_asr="Qwen3ASRConfig",
+     qwen3_next="Qwen3NextConfig",
+     qwen3_5="Qwen3_5Config",
++    qwen3_5_text="Qwen3_5TextConfig",
+     qwen3_5_moe="Qwen3_5MoeConfig",
++    qwen3_5_moe_text="Qwen3_5MoeTextConfig",
+     lfm2_moe="Lfm2MoeConfig",
+     tarsier2="Tarsier2Config",
+ )

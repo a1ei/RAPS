@@ -1,0 +1,8 @@
+[
+  {
+    "sample_id": "example-1",
+    "family": "gsm8k",
+    "problem": "A shop has 17 pens and gets 28 more. How many pens are there now? Give the final number.",
+    "gold": "45"
+  }
+]
